@@ -1,14 +1,21 @@
 import type { Express, Request } from "express";
 import crypto from "node:crypto";
+import { z } from "zod";
 import type { AppConfig, MockClient, MockTenant, MockUser } from "../config.js";
 import { saveConfig } from "../config.js";
 import { satisfiesMfa } from "../oidc/auth-level.js";
 import { constantTimeEqual, getSessionUser, setSessionUser } from "../oidc/session.js";
 import { createCodeChallenge, verifyCodeVerifier } from "../oidc/pkce.js";
+import type { PasswordStore } from "../oidc/passwords.js";
 import { listEffectiveUsers, resolveEffectiveUser } from "../oidc/users.js";
 import { ClientSecretRotationError } from "../oidc/client-secret-rotation.js";
 import { findClient, findTenant, findUser, validateRedirectUri, validateScopes } from "../oidc/validation.js";
-import { renderAdminPage, renderAdminSetupPage } from "../views/admin.js";
+import {
+  renderAdminPage,
+  renderAdminSetupPage,
+  renderBootstrapAdminPage,
+  renderBootstrapKeyPage
+} from "../views/admin.js";
 import { readObjectBody, readString } from "./http.js";
 import type { RouteContext } from "./types.js";
 
@@ -17,6 +24,13 @@ const ADMIN_CLIENT_ID = "internal-admin";
 const ADMIN_ROLE = "internal-admin";
 const ADMIN_CLAIM = "internal_admin";
 const SECRET_MASK = "********";
+const BOOTSTRAP_COOKIE = "az_oidc_mock_admin_setup";
+const BOOTSTRAP_SESSION_LIFETIME_MS = 15 * 60 * 1000;
+
+type BootstrapSession = {
+  csrfToken: string;
+  expiresAt: number;
+};
 
 type UserAuthStatus = {
   mfa: boolean;
@@ -27,6 +41,153 @@ type UserAuthStatus = {
  * Registers the authenticated admin web UI and its JSON mutation APIs.
  */
 export function registerAdminRoutes(app: Express, context: RouteContext): void {
+  const setupKey = { value: context.bootstrapSetupKey };
+  const setupSessions = new Map<string, BootstrapSession>();
+
+  /**
+   * Routes fresh installations to the setup key screen until the first admin is ready.
+   */
+  app.get("/", (_req, res) => {
+    if (!setupKey.value) {
+      res.redirect("/internal/admin");
+      return;
+    }
+    setNoStoreHeaders(res);
+    res.type("html").send(renderBootstrapKeyPage());
+  });
+
+  /**
+   * Checks the console-issued setup key and starts a short-lived wizard session.
+   */
+  app.post("/setup/authenticate", (req, res) => {
+    setNoStoreHeaders(res);
+    if (!setupKey.value) {
+      res.redirect(303, "/");
+      return;
+    }
+
+    const body = readObjectBody(req);
+    const submittedKey = readString(body.setup_key) ?? "";
+    if (!constantTimeEqual(submittedKey, setupKey.value)) {
+      context.logger.warn("initial admin setup key rejected", { source: req.ip });
+      res.status(401).type("html").send(renderBootstrapKeyPage("That setup key is invalid. Check the server console and try again."));
+      return;
+    }
+
+    pruneBootstrapSessions(setupSessions);
+    if (setupSessions.size >= 20) {
+      res.status(429).type("html").send(renderBootstrapKeyPage("Too many setup sessions are active. Wait a few minutes and try again."));
+      return;
+    }
+
+    const token = crypto.randomBytes(32).toString("base64url");
+    const csrfToken = crypto.randomBytes(32).toString("base64url");
+    setupSessions.set(token, { csrfToken, expiresAt: Date.now() + BOOTSTRAP_SESSION_LIFETIME_MS });
+    res.cookie(BOOTSTRAP_COOKIE, token, {
+      httpOnly: true,
+      sameSite: "strict",
+      secure: new URL(context.getConfig().baseUrl).protocol === "https:",
+      path: "/",
+      maxAge: BOOTSTRAP_SESSION_LIFETIME_MS
+    });
+    res.redirect(303, "/setup/admin");
+  });
+
+  /**
+   * Shows the internal admin enrollment form after setup-key authentication.
+   */
+  app.get("/setup/admin", (req, res) => {
+    setNoStoreHeaders(res);
+    if (!setupKey.value) {
+      res.redirect(303, "/");
+      return;
+    }
+    const session = getBootstrapSession(req, setupSessions);
+    if (!session) {
+      res.clearCookie(BOOTSTRAP_COOKIE, {
+        httpOnly: true,
+        sameSite: "strict",
+        secure: new URL(context.getConfig().baseUrl).protocol === "https:",
+        path: "/"
+      });
+      res.redirect(303, "/");
+      return;
+    }
+    res.type("html").send(renderBootstrapAdminPage(session.csrfToken));
+  });
+
+  /**
+   * Creates the initial internal admin, persists its password hash and saves config.
+   */
+  app.post("/setup/complete", (req, res) => {
+    setNoStoreHeaders(res);
+    if (!setupKey.value) {
+      res.redirect(303, "/");
+      return;
+    }
+    const bootstrap = getBootstrapSession(req, setupSessions);
+    if (!bootstrap) {
+      res.status(401).type("html").send(renderBootstrapKeyPage("Your setup session expired. Enter the setup key again."));
+      return;
+    }
+
+    const body = readObjectBody(req);
+    const suppliedCsrf = readString(body.csrf_token) ?? "";
+    if (!constantTimeEqual(suppliedCsrf, bootstrap.csrfToken)) {
+      res.status(403).type("html").send(renderBootstrapAdminPage(bootstrap.csrfToken, "", "Your setup session is invalid. Reload the page and try again."));
+      return;
+    }
+
+    const emailResult = z.string().trim().email().max(254).safeParse(body.email);
+    const email = emailResult.success ? emailResult.data.toLowerCase() : "";
+    const password = readString(body.password) ?? "";
+    const passwordConfirm = readString(body.password_confirm) ?? "";
+    if (!email) {
+      res.status(400).type("html").send(renderBootstrapAdminPage(bootstrap.csrfToken, "", "Enter a valid email address."));
+      return;
+    }
+    if (password.length < 12 || password.length > 1024) {
+      res.status(400).type("html").send(renderBootstrapAdminPage(bootstrap.csrfToken, email, "Choose a password between 12 and 1024 characters."));
+      return;
+    }
+    if (password !== passwordConfirm) {
+      res.status(400).type("html").send(renderBootstrapAdminPage(bootstrap.csrfToken, email, "The passwords do not match."));
+      return;
+    }
+    if (!context.configPath) {
+      res.status(503).type("html").send(renderBootstrapAdminPage(bootstrap.csrfToken, email, "Configuration cannot be saved because no config path is available."));
+      return;
+    }
+
+    const nextConfig = addInternalAdmin(context.getConfig(), email);
+    const adminUser = nextConfig.tenants.find((tenant) => tenant.tenantId === ADMIN_TENANT_ID)!.users
+      .find((user) => user.email.toLowerCase() === email)!;
+    try {
+      context.passwordStore.setPassword(ADMIN_TENANT_ID, adminUser.sub, password);
+      const saved = saveConfig(context.configPath, nextConfig);
+      context.onConfigSaved?.(saved);
+      setupKey.value = undefined;
+      setupSessions.clear();
+      res.clearCookie(BOOTSTRAP_COOKIE, {
+        httpOnly: true,
+        sameSite: "strict",
+        secure: new URL(context.getConfig().baseUrl).protocol === "https:",
+        path: "/"
+      });
+      context.logger.info("initial internal admin setup completed", { userSub: adminUser.sub });
+      res.redirect(303, "/internal/admin");
+    } catch (error) {
+      context.logger.error("initial internal admin setup failed", {
+        error: error instanceof Error ? error.message : "unknown error"
+      });
+      res.status(503).type("html").send(renderBootstrapAdminPage(
+        bootstrap.csrfToken,
+        email,
+        "The administrator could not be saved. Check the server logs and try again."
+      ));
+    }
+  });
+
   /**
    * Serves the admin UI after validating the internal tenant session.
    */
@@ -421,6 +582,113 @@ export function registerAdminRoutes(app: Express, context: RouteContext): void {
 }
 
 /**
+ * Adds or updates the secure internal tenant and grants the selected account admin access.
+ */
+function addInternalAdmin(config: AppConfig, email: string): AppConfig {
+  const existingTenant = findTenant(config, ADMIN_TENANT_ID);
+  const existingUser = existingTenant?.users.find((candidate) =>
+    candidate.email.toLowerCase() === email || candidate.preferred_username.toLowerCase() === email
+  );
+  const userSub = existingUser?.sub ?? crypto.randomUUID();
+  const displayName = existingUser?.name ?? email.slice(0, email.indexOf("@"));
+  const adminUser: MockUser = {
+    ...(existingUser ?? {}),
+    sub: userSub,
+    name: displayName || email,
+    email,
+    preferred_username: email,
+    roles: [...new Set([...(existingUser?.roles ?? []), ADMIN_ROLE])],
+    claims: { ...(existingUser?.claims ?? {}), [ADMIN_CLAIM]: true }
+  };
+  const users = [
+    ...(existingTenant?.users ?? []).filter((candidate) => candidate.sub !== userSub),
+    adminUser
+  ];
+
+  const callbackUri = adminRedirectUri(config);
+  const clients = [...(existingTenant?.clients ?? [])];
+  const clientIndex = clients.findIndex((client) => client.clientId === ADMIN_CLIENT_ID);
+  if (clientIndex >= 0) {
+    const existingClient = clients[clientIndex];
+    clients[clientIndex] = {
+      ...existingClient,
+      redirectUris: [...new Set([...existingClient.redirectUris, callbackUri])],
+      allowedScopes: [...new Set([...existingClient.allowedScopes, "openid", "profile", "email"])],
+      enabled: true
+    };
+  } else {
+    const adminClient: MockClient = {
+      clientId: ADMIN_CLIENT_ID,
+      redirectUris: [callbackUri],
+      allowedScopes: ["openid", "profile", "email"],
+      enabled: true
+    };
+    clients.push(adminClient);
+  }
+
+  const internalTenant: MockTenant = {
+    ...(existingTenant ?? {}),
+    tenantId: ADMIN_TENANT_ID,
+    displayName: existingTenant?.displayName ?? "Internal Admin",
+    clients,
+    users,
+    sharedUsers: existingTenant?.sharedUsers ?? [],
+    devices: existingTenant?.devices ?? [],
+    secure: true,
+    enableSessions: true,
+    sessionLifetimeSeconds: existingTenant?.sessionLifetimeSeconds ?? 8 * 60 * 60,
+    twoFactorEnabled: existingTenant?.twoFactorEnabled ?? false,
+    twoFactorMandatory: existingTenant?.twoFactorMandatory ?? false,
+    passkeysEnabled: existingTenant?.passkeysEnabled ?? false,
+    passkeysMandatory: existingTenant?.passkeysMandatory ?? false
+  };
+  const tenants = existingTenant
+    ? config.tenants.map((tenant) => tenant.tenantId === ADMIN_TENANT_ID ? internalTenant : tenant)
+    : [...config.tenants, internalTenant];
+  return { ...config, tenants };
+}
+
+function setNoStoreHeaders(res: import("express").Response): void {
+  res.setHeader("Cache-Control", "no-store");
+  res.setHeader("Pragma", "no-cache");
+}
+
+function getBootstrapSession(req: Request, sessions: Map<string, BootstrapSession>): BootstrapSession | undefined {
+  const token = readBootstrapCookie(req.header("cookie"));
+  if (!token) return undefined;
+  const session = sessions.get(token);
+  if (!session) return undefined;
+  if (session.expiresAt <= Date.now()) {
+    sessions.delete(token);
+    return undefined;
+  }
+  return session;
+}
+
+function readBootstrapCookie(header: string | undefined): string | undefined {
+  if (!header) return undefined;
+  let value: string | undefined;
+  for (const part of header.split(";")) {
+    const separator = part.indexOf("=");
+    if (separator < 0 || part.slice(0, separator).trim() !== BOOTSTRAP_COOKIE) continue;
+    if (value !== undefined) return undefined;
+    try {
+      value = decodeURIComponent(part.slice(separator + 1).trim());
+    } catch {
+      return undefined;
+    }
+  }
+  return value && /^[A-Za-z0-9_-]{43}$/.test(value) ? value : undefined;
+}
+
+function pruneBootstrapSessions(sessions: Map<string, BootstrapSession>): void {
+  const now = Date.now();
+  for (const [token, session] of sessions) {
+    if (session.expiresAt <= now) sessions.delete(token);
+  }
+}
+
+/**
  * Builds runtime security enrollment status for the admin UI without persisting it in config.
  */
 function createAuthStatus(config: AppConfig, context: RouteContext): Record<string, Record<string, UserAuthStatus>> {
@@ -517,6 +785,17 @@ function getAdminSetup(config: AppConfig):
   }
 
   return { ok: true, tenant, client };
+}
+
+/**
+ * Returns whether an internal admin account can sign in with a stored password.
+ */
+export function isAdminSetupComplete(config: AppConfig, passwordStore: PasswordStore): boolean {
+  const setup = getAdminSetup(config);
+  if (!setup.ok) return false;
+  return listEffectiveUsers(config, setup.tenant).some(({ user, homeTenant }) =>
+    isAdminUser(user) && passwordStore.hasPassword(homeTenant.tenantId, user.sub)
+  );
 }
 
 /**

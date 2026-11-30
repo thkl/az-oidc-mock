@@ -16,6 +16,7 @@ export type RouteContext = {
   passkeyStore: PasskeyStore;
   mfaStore: MfaStore;
   adminToken?: string;
+  bootstrapSetupKey?: string;
   sessionSecret: string;
   configPath?: string;
   onConfigSaved?: (config: AppConfig) => void;

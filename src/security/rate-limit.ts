@@ -5,7 +5,7 @@ const WINDOW_MS = 5 * 60 * 1000;
 const MAX_BUCKETS = 50_000;
 
 type RateLimitPolicy = {
-  group: "admin" | "login" | "passkey" | "token" | "rotation";
+  group: "admin" | "login" | "passkey" | "token" | "rotation" | "setup";
   tenantId: string;
   principal?: string;
   sourceLimit: number;
@@ -53,6 +53,15 @@ export function createAuthenticationRateLimitMiddleware(): RequestHandler {
 
 function identifyPolicy(req: Request): RateLimitPolicy | undefined {
   const normalizedPath = (req.path.replace(/\/+$/, "") || "/").toLowerCase();
+  if (req.method === "POST" && normalizedPath === "/setup/authenticate") {
+    return {
+      group: "setup",
+      tenantId: "bootstrap",
+      sourceLimit: 10,
+      principalLimit: 10
+    };
+  }
+
   if (req.method === "GET" && (normalizedPath === "/internal/admin" || normalizedPath === "/internal/admin/callback")) {
     return {
       group: "admin",

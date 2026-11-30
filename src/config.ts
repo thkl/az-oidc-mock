@@ -251,6 +251,42 @@ export function parseConfig(raw: unknown): AppConfig {
 }
 
 /**
+ * Builds an in-memory starter config for a fresh install before the admin wizard is completed.
+ */
+export function createBootstrapConfig(): AppConfig {
+  const port = readPortOverride(3000);
+  const baseUrl = readBaseUrlOverride(`http://localhost:${port}`);
+  return parseConfig({
+    port,
+    baseUrl,
+    verbose: false,
+    logging: { level: "info", transports: [{ transport: "console" }] },
+    tokenLifetimeSeconds: 3600,
+    refreshTokenLifetimeSeconds: 86400,
+    rotateRefreshTokens: true,
+    tenants: [
+      {
+        tenantId: "internal",
+        displayName: "Internal Admin",
+        secure: true,
+        enableSessions: true,
+        sessionLifetimeSeconds: 28800,
+        clients: [
+          {
+            clientId: "internal-admin",
+            redirectUris: [`${baseUrl.replace(/\/$/, "")}/internal/admin/callback`],
+            allowedScopes: ["openid", "profile", "email"],
+            enabled: true
+          }
+        ],
+        devices: [],
+        users: []
+      }
+    ]
+  });
+}
+
+/**
  * Loads, validates, and normalizes the JSON configuration file.
  */
 export function loadConfig(configPath = process.env.CONFIG_PATH ?? "config.json"): AppConfig {

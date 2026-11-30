@@ -24,6 +24,7 @@ type AppDeps = {
   passkeyStore?: PasskeyStore;
   mfaStore?: MfaStore;
   adminToken?: string;
+  bootstrapSetupKey?: string;
   rotationManagerId?: string;
   rotationApiAllowlist?: ClientSecretRotationPermission[];
   clientSecretRotationStore?: ClientSecretRotationStore;
@@ -44,6 +45,7 @@ export function createApp({
   passkeyStore = new PasskeyStore(),
   mfaStore = new MfaStore(),
   adminToken,
+  bootstrapSetupKey,
   rotationManagerId,
   rotationApiAllowlist,
   clientSecretRotationStore,
@@ -64,6 +66,7 @@ export function createApp({
     passkeyStore,
     mfaStore,
     adminToken,
+    bootstrapSetupKey,
     rotationManagerId,
     rotationApiAllowlist,
     clientSecretRotationStore,
@@ -98,10 +101,6 @@ export function createApp({
     next();
   });
   app.use(createAuthenticationRateLimitMiddleware());
-
-  app.get("/", (_req, res) => {
-    res.redirect("/internal/admin");
-  });
 
   app.get("/health", (_req, res) => {
     res.json({ status: "ok" });

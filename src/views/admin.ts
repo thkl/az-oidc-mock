@@ -1034,6 +1034,79 @@ export function renderAdminPage(user: MockUser): string {
 }
 
 /**
+ * Renders the one-time-key screen for first-run setup.
+ */
+export function renderBootstrapKeyPage(error?: string): string {
+  return renderBootstrapPage("Step 1 of 2", "Secure this installation", `
+    <p>Enter the one-time setup key printed in the server console to create the internal administrator.</p>
+    ${error ? `<div class="error" role="alert">${escapeHtml(error)}</div>` : ""}
+    <form method="post" action="/setup/authenticate">
+      <label for="setup-key">Setup key</label>
+      <input id="setup-key" name="setup_key" type="password" autocomplete="one-time-code" required autofocus>
+      <button type="submit">Continue</button>
+    </form>
+    <p class="footnote">This key is only valid until the first administrator is created.</p>
+  `);
+}
+
+/**
+ * Renders the first-run internal administrator form.
+ */
+export function renderBootstrapAdminPage(csrfToken: string, email = "", error?: string): string {
+  return renderBootstrapPage("Step 2 of 2", "Create the internal administrator", `
+    <p>Choose the email address and password you will use to sign in to the admin UI.</p>
+    ${error ? `<div class="error" role="alert">${escapeHtml(error)}</div>` : ""}
+    <form method="post" action="/setup/complete">
+      <input type="hidden" name="csrf_token" value="${escapeHtml(csrfToken)}">
+      <label for="admin-email">Email address</label>
+      <input id="admin-email" name="email" type="email" autocomplete="email" maxlength="254" value="${escapeHtml(email)}" required autofocus>
+      <label for="admin-password">Password</label>
+      <input id="admin-password" name="password" type="password" autocomplete="new-password" minlength="12" maxlength="1024" required>
+      <label for="admin-password-confirm">Confirm password</label>
+      <input id="admin-password-confirm" name="password_confirm" type="password" autocomplete="new-password" minlength="12" maxlength="1024" required>
+      <button type="submit">Create administrator</button>
+    </form>
+    <p class="footnote">The account is added to the internal tenant. Its password is stored as a salted hash in the passwd file.</p>
+  `);
+}
+
+function renderBootstrapPage(step: string, title: string, content: string): string {
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>${escapeHtml(title)} · OIDC Mock</title>
+  <style>
+    :root { color-scheme: dark; --bg: #101827; --surface: #172338; --line: #334763; --text: #edf4ff; --muted: #adbed4; --primary: #60a5fa; --danger-bg: #3c202b; --danger: #fecaca; font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100dvh; display: grid; place-items: center; padding: 24px; background: radial-gradient(ellipse at top, #1d3555, var(--bg) 65%); color: var(--text); }
+    main { width: min(480px, 100%); border: 1px solid var(--line); border-radius: 14px; background: var(--surface); padding: clamp(22px, 5vw, 36px); box-shadow: 0 24px 72px rgb(0 0 0 / 30%); }
+    .step { margin: 0 0 10px; color: var(--primary); font-size: 12px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+    h1 { margin: 0; font-size: clamp(23px, 5vw, 30px); line-height: 1.2; }
+    p { color: var(--muted); line-height: 1.55; }
+    form { display: grid; gap: 11px; margin-top: 24px; }
+    label { font-size: 14px; font-weight: 650; }
+    input { width: 100%; min-height: 46px; border: 1px solid var(--line); border-radius: 7px; background: #0e1726; color: var(--text); padding: 10px 12px; font: inherit; }
+    input:focus-visible, button:focus-visible { outline: 3px solid var(--primary); outline-offset: 2px; }
+    button { min-height: 46px; margin-top: 8px; border: 0; border-radius: 7px; background: var(--primary); color: #071426; font: inherit; font-weight: 750; cursor: pointer; }
+    button:hover { background: #93c5fd; }
+    .error { margin-top: 18px; border: 1px solid #7f3442; border-radius: 7px; background: var(--danger-bg); color: var(--danger); padding: 11px 12px; }
+    .footnote { margin: 18px 0 0; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <main>
+    <p class="step">${escapeHtml(step)}</p>
+    <h1>${escapeHtml(title)}</h1>
+    ${content}
+  </main>
+</body>
+</html>`;
+}
+
+/**
  * Renders setup guidance when the internal admin tenant is missing or invalid.
  */
 export function renderAdminSetupPage(message: string, example: string): string {

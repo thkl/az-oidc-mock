@@ -11,7 +11,7 @@ pnpm install
 pnpm dev
 ```
 
-The server reads `config.json` by default. Override it with:
+The server reads `config.json` by default. If it is missing, the server starts with an in-memory starter config and creates `config.json` when the first-run admin wizard is completed. Override the config path with:
 
 ```bash
 CONFIG_PATH=/path/to/config.json pnpm start
@@ -229,6 +229,10 @@ Open the built-in admin console at:
 ```text
 http://localhost:3000/internal/admin
 ```
+
+On startup, if the internal admin does not have a usable password yet, the server prints a one-time setup key to its console output. Open the server root URL, enter that key, and complete the wizard with the internal admin email and password. The wizard creates or updates the `internal` tenant and `internal-admin` client, saves the config, and stores only a salted password hash in `passwd`. Keep the config directory writable and persistent. The setup key stops working after the first admin is created.
+
+The existing password reset endpoints remain available: signed-in administrators can reset a user's password through `POST /internal/admin/api/passwords`, and deployments using `OIDC_MOCK_ADMIN_TOKEN` can use `POST /:tenantId/internal/passwords`.
 
 The admin console uses the mock itself for authentication. Configure a secure tenant named `internal` with a client named `internal-admin`; the server rejects the admin UI if this tenant is not secure. The signed-in user must have either the `internal-admin` role or `claims.internal_admin: true`.
 

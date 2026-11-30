@@ -66,6 +66,14 @@ export class PasswordStore {
   }
 
   /**
+   * Checks whether a password record exists for the user without exposing its hash.
+   */
+  hasPassword(tenantId: string, userSub: string): boolean {
+    const hash = this.findHash(tenantId, userSub);
+    return hash !== undefined && isPasswordHashShape(hash);
+  }
+
+  /**
    * Finds the encoded hash line for a tenant user.
    */
   private findHash(tenantId: string, userSub: string): string | undefined {
@@ -153,4 +161,19 @@ function isRecordFor(line: string, tenantId: string, userSub: string): boolean {
   }
   const [recordTenantId, recordUserSub] = line.split(":");
   return recordTenantId === tenantId && recordUserSub === userSub;
+}
+
+/**
+ * Checks the stored hash envelope without doing a costly password derivation.
+ */
+function isPasswordHashShape(encodedHash: string): boolean {
+  const [prefix, iterationsText, salt, expectedHash, extra] = encodedHash.split("$");
+  const iterations = Number(iterationsText);
+  if (
+    prefix !== HASH_PREFIX || !Number.isInteger(iterations) || iterations <= 0 || iterations > 10_000_000 ||
+    !salt || !expectedHash || extra !== undefined || !/^[A-Za-z0-9_-]+$/.test(salt) || !/^[A-Za-z0-9_-]+$/.test(expectedHash)
+  ) {
+    return false;
+  }
+  return Buffer.from(salt, "base64url").length === 16 && Buffer.from(expectedHash, "base64url").length === HASH_KEY_LENGTH;
 }
