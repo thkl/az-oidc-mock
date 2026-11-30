@@ -5,12 +5,12 @@ import type { AppConfig, MockClient, MockTenant, MockUser } from "../config.js";
 import { tenantIssuer } from "../config.js";
 import type { Logger } from "../logger.js";
 import type { AuthContext } from "../oidc/auth-level.js";
-import { authContext, isAuthLevel } from "../oidc/auth-level.js";
+import { authContext, isAuthLevel, satisfiesMfa } from "../oidc/auth-level.js";
 import type { SigningKeys } from "../oidc/keys.js";
 import { isS256CodeChallenge, verifyCodeVerifier } from "../oidc/pkce.js";
 import { createTotpSecret, createTotpUri, verifyTotpSecret } from "../oidc/mfa.js";
 import type { ClientSecretRotationStore } from "../oidc/client-secret-rotation.js";
-import { createPasskeyChallenge, verifyPasskeyRegistration } from "../oidc/passkeys.js";
+import { createPasskeyChallenge, PasskeyCredentialConflictError, verifyPasskeyRegistration } from "../oidc/passkeys.js";
 import type { PasswordStore } from "../oidc/passwords.js";
 import {
   clearSessionUser,
@@ -21,7 +21,7 @@ import {
 } from "../oidc/session.js";
 import type { OidcState } from "../oidc/state.js";
 import { isInactiveRefreshTokenDevice, resolveActiveTokenSubject } from "../oidc/token-subject.js";
-import { createAccessToken, createIdToken } from "../oidc/tokens.js";
+import { createAccessToken, createIdToken, customClaims } from "../oidc/tokens.js";
 import { listEffectiveUsers, resolveEffectiveUser, resolveEffectiveUserByUsername, type ResolvedUser } from "../oidc/users.js";
 import {
   findClient,
@@ -73,6 +73,7 @@ type ValidatedAuthorizeRequest = {
 };
 
 type MfaChallenge = {
+  purpose: "mfa";
   tenantId: string;
   userSub: string;
   request: ValidatedAuthorizeRequest;
@@ -80,6 +81,8 @@ type MfaChallenge = {
   setupSecret?: string;
   expiresAt: number;
 };
+
+type PasskeyChallengePurpose = "passkey-setup" | "passkey-register" | "passkey-auth";
 
 type ClientAuthenticationMethod = "client_secret_basic" | "client_secret_post" | "none";
 
@@ -91,9 +94,10 @@ type ClientAuthenticationResult =
     clientAuthMethod: ClientAuthenticationMethod;
     clientSecretProvided: boolean;
     reason: "missing_client_id" | "unknown_client" | "client_disabled" | "client_secret_missing" | "client_secret_invalid";
-  };
+};
 
 type PasskeyChallenge = {
+  purpose: PasskeyChallengePurpose;
   tenantId: string;
   userSub: string;
   request: ValidatedAuthorizeRequest;
@@ -162,8 +166,16 @@ export function registerOidcRoutes(app: Express, context: RouteContext): void {
       );
       return;
     }
-    // A mandatory passkey policy also applies to existing sessions, including sessions created before policy changes.
-    if (enableSessions === true) {
+    const prompts = parseScopes(readString(authorizeQuery.prompt));
+    const promptNone = prompts.includes("none");
+    const promptLogin = prompts.includes("login");
+    if (promptNone && promptLogin) {
+      sendAuthorizeError(res, validation.request.redirectUri, validation.request.state, "invalid_request", "prompt=none cannot be combined with prompt=login");
+      return;
+    }
+
+    // A mandatory passkey or 2FA policy also applies to existing sessions, including sessions created before policy changes.
+    if (enableSessions === true && !promptLogin) {
       const storedSession = getSessionUser(req, config, tenant, context.sessionSecret, context.passkeyStore);
       // A session older than the requested max_age is ignored, so the user has to authenticate again.
       const sessionUser = storedSession && satisfiesMaxAge(storedSession.authTime, validation.request.maxAge)
@@ -171,8 +183,10 @@ export function registerOidcRoutes(app: Express, context: RouteContext): void {
         : undefined;
       if (sessionUser) {
         const sessionAuth = authContext("cookie", sessionUser.authLevel);
-        if (!satisfiesRequestedAcr(validation.request, sessionAuth)) {
-          if (req.query.prompt === "none") {
+        const requiresMfa = !satisfiesRequestedAcr(validation.request, sessionAuth) ||
+          (tenant.twoFactorMandatory && !satisfiesMfa(sessionAuth.originalLevel));
+        if (requiresMfa) {
+          if (promptNone) {
             sendAuthorizeError(res, validation.request.redirectUri, validation.request.state, "interaction_required", "MFA is required for this request");
             return;
           }
@@ -217,7 +231,7 @@ export function registerOidcRoutes(app: Express, context: RouteContext): void {
         return;
       }
     }
-    if (req.query.prompt === "none") {
+    if (promptNone) {
       context.logger.verbose(config, "silent authorize requires login", {
         tenantId: tenant.tenantId,
         clientId: validation.client.clientId
@@ -248,10 +262,11 @@ export function registerOidcRoutes(app: Express, context: RouteContext): void {
       res.status(403).json({ error: "csrf_failed", error_description: "Login CSRF token is missing or invalid" });
       return;
     }
-    const csrfToken = readString(req.body.csrf_token) ?? "";
-    context.logger.verbose(config, "login form submitted", { tenantId: tenant.tenantId, clientId: req.body.client_id });
+    const body = readObjectBody(req);
+    const csrfToken = readString(body.csrf_token) ?? "";
+    context.logger.verbose(config, "login form submitted", { tenantId: tenant.tenantId, clientId: body.client_id });
 
-    const authorizeQuery = req.body as AuthorizeQuery;
+    const authorizeQuery = body as AuthorizeQuery;
     const validation = validateAuthorizeRequest(config, tenant, authorizeQuery, context.clientSecretRotationStore);
     if (!validation.ok) {
       context.logger.warn("login request rejected", {
@@ -269,57 +284,70 @@ export function registerOidcRoutes(app: Express, context: RouteContext): void {
       return;
     }
 
-    // Optional passkey setup can be skipped only when tenant policy allows it.
-    const passkeyChallenge = readString(req.body.passkey_challenge)
-      ? verifyPasskeyChallenge(readString(req.body.passkey_challenge), tenant.tenantId, context.sessionSecret)
-      : undefined;
-    if (passkeyChallenge && readString(req.body.passkey_action) === "continue") {
+    // Optional passkey setup can be skipped only when tenant policy allows it and the token is a passkey-setup token.
+    const rawPasskeyChallenge = readString(body.passkey_challenge);
+    if (rawPasskeyChallenge && readString(body.passkey_action) === "continue") {
+      const passkeyChallenge = verifyPasskeyChallenge(rawPasskeyChallenge, tenant.tenantId, context.sessionSecret, "passkey-setup");
+      if (!passkeyChallenge || passkeyChallenge.webauthnChallenge !== undefined) {
+        res.setHeader("Cache-Control", "no-store");
+        res.type("html").status(401).send(renderLoginPage(
+          tenant,
+          authorizeParamsFromRequest(validation.client, validation.request, csrfToken),
+          "Passkey setup challenge is invalid or expired",
+          listEffectiveUsers(config, tenant).map((entry) => entry.user)
+        ));
+        return;
+      }
       if (!sameAuthorizeRequest(passkeyChallenge.request, validation.request)) {
         sendAuthorizeError(res, validation.request.redirectUri, validation.request.state, "invalid_request", "Login continuation does not match the original authorization request");
         return;
       }
       const user = resolveEffectiveUser(config, tenant, passkeyChallenge.userSub);
-      if (user) {
-        if (tenant.passkeysMandatory && !context.passkeyStore.isEnrolled(user.homeTenant.tenantId, user.user.sub)) {
-          res.status(403).json({ error: "passkey_required", error_description: "A passkey must be enrolled before login can continue" });
-          return;
-        }
-        completeLogin({
-          tenant,
-          user: user.user,
-          validation: { client: validation.client, request: passkeyChallenge.request },
-          req,
-          res,
-          state: context.state,
-          sessionSecret: context.sessionSecret,
-          logger: context.logger,
-          config,
-          auth: passkeyChallenge.auth
-        });
+      if (!user) {
+        sendAuthorizeError(res, validation.request.redirectUri, validation.request.state, "access_denied", "User no longer exists");
         return;
       }
+      if (tenant.passkeysMandatory && !context.passkeyStore.isEnrolled(user.homeTenant.tenantId, user.user.sub)) {
+        res.status(403).json({ error: "passkey_required", error_description: "A passkey must be enrolled before login can continue" });
+        return;
+      }
+      completeLogin({
+        tenant,
+        user: user.user,
+        validation: { client: validation.client, request: passkeyChallenge.request },
+        req,
+        res,
+        state: context.state,
+        sessionSecret: context.sessionSecret,
+        logger: context.logger,
+        config,
+        auth: passkeyChallenge.auth
+      });
+      return;
     }
 
     // A signed MFA challenge means this POST is continuing the second-factor flow.
-    const challenge = readString(req.body.mfa_challenge)
-      ? verifyMfaChallenge(readString(req.body.mfa_challenge), tenant.tenantId, context.sessionSecret)
+    const rawMfaChallenge = readString(body.mfa_challenge);
+    const challenge = rawMfaChallenge
+      ? verifyMfaChallenge(rawMfaChallenge, tenant.tenantId, context.sessionSecret)
       : undefined;
     if (challenge && !sameAuthorizeRequest(challenge.request, validation.request)) {
       sendAuthorizeError(res, validation.request.redirectUri, validation.request.state, "invalid_request", "Login continuation does not match the original authorization request");
       return;
     }
-    const login = challenge
+    const login = rawMfaChallenge
       ? authenticateMfaChallengeUser(config, tenant, challenge)
       : authenticateLogin(config, tenant, req, context.passwordStore);
     if (!login.ok) {
       context.logger.warn("login rejected", { tenantId: tenant.tenantId, reason: login.description });
-      if (tenant.secure) {
+      if (tenant.secure || rawMfaChallenge) {
         res.setHeader("Cache-Control", "no-store");
         res.type("html").status(401).send(renderLoginPage(
           tenant,
           authorizeParamsFromRequest(validation.client, validation.request, csrfToken),
           login.description,
-          listEffectiveUsers(config, tenant).map((entry) => entry.user)
+          listEffectiveUsers(config, tenant).map((entry) => entry.user),
+          readString(body.username)
         ));
         return;
       }
@@ -348,6 +376,7 @@ export function registerOidcRoutes(app: Express, context: RouteContext): void {
     // First successful password login can branch into passkey enrollment before code issuance.
     if (shouldShowPasskeySetup(tenant, context.passkeyStore.isEnrolled(login.user.homeTenant.tenantId, login.user.user.sub))) {
       const passkeyChallengeValue = createPasskeyLoginChallenge({
+        purpose: "passkey-setup",
         tenantId: tenant.tenantId,
         userSub: login.user.user.sub,
         request: validation.request,
@@ -384,16 +413,18 @@ export function registerOidcRoutes(app: Express, context: RouteContext): void {
     const tenant = getTenantOr404(config, req, res);
     if (!tenant) return;
     const body = readObjectBody(req);
-    const passkeyChallenge = verifyPasskeyChallenge(readString(body.passkey_challenge), tenant.tenantId, context.sessionSecret);
+    const passkeyChallenge = verifyPasskeyChallenge(readString(body.passkey_challenge), tenant.tenantId, context.sessionSecret, "passkey-setup");
     const user = passkeyChallenge ? resolveEffectiveUser(config, tenant, passkeyChallenge.userSub) : undefined;
-    if (!(tenant.passkeysEnabled || tenant.passkeysMandatory) || !passkeyChallenge || !user) {
+    if (!tenant.secure || !(tenant.passkeysEnabled || tenant.passkeysMandatory) || !passkeyChallenge || !user) {
       res.status(400).json({ error: "invalid_request", error_description: "Passkey setup challenge is invalid" });
       return;
     }
 
     const webauthnChallenge = createPasskeyChallenge();
     // The registration token binds the browser WebAuthn challenge to the original authorize request.
-    const registrationToken = createPasskeyLoginChallenge({ ...passkeyChallenge, webauthnChallenge }, context.sessionSecret);
+    const registrationToken = createPasskeyLoginChallenge({ ...passkeyChallenge, purpose: "passkey-register", webauthnChallenge }, context.sessionSecret);
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Pragma", "no-cache");
     res.json({
       registrationToken,
       publicKey: {
@@ -424,12 +455,12 @@ export function registerOidcRoutes(app: Express, context: RouteContext): void {
     const tenant = getTenantOr404(config, req, res);
     if (!tenant) return;
     const body = readObjectBody(req);
-    const token = verifyPasskeyChallenge(readString(body.registration_token), tenant.tenantId, context.sessionSecret);
+    const token = verifyPasskeyChallenge(readString(body.registration_token), tenant.tenantId, context.sessionSecret, "passkey-register");
     const user = token ? resolveEffectiveUser(config, tenant, token.userSub) : undefined;
     const response = body.response && typeof body.response === "object" && !Array.isArray(body.response)
       ? body.response as Record<string, unknown>
       : {};
-    if (!(tenant.passkeysEnabled || tenant.passkeysMandatory) || !token?.webauthnChallenge || !user) {
+    if (!tenant.secure || !(tenant.passkeysEnabled || tenant.passkeysMandatory) || !token?.webauthnChallenge || !user) {
       res.status(400).json({ error: "invalid_request", error_description: "Passkey registration token is invalid" });
       return;
     }
@@ -446,15 +477,27 @@ export function registerOidcRoutes(app: Express, context: RouteContext): void {
       res.status(400).json({ error: "invalid_passkey", error_description: registration.description });
       return;
     }
+    if (!context.state.consumeWebauthnChallenge(token.webauthnChallenge, token.expiresAt)) {
+      res.status(400).json({ error: "invalid_request", error_description: "Passkey registration challenge has already been used" });
+      return;
+    }
 
     // Store credentials against the home tenant so shared users keep one passkey identity.
-    context.passkeyStore.add({
-      tenantId: user.homeTenant.tenantId,
-      userSub: user.user.sub,
-      credentialId: registration.credentialId,
-      publicKeyCose: registration.publicKeyCose,
-      counter: registration.counter
-    });
+    try {
+      context.passkeyStore.add({
+        tenantId: user.homeTenant.tenantId,
+        userSub: user.user.sub,
+        credentialId: registration.credentialId,
+        publicKeyCose: registration.publicKeyCose,
+        counter: registration.counter
+      });
+    } catch (error) {
+      if (error instanceof PasskeyCredentialConflictError) {
+        res.status(409).json({ error: "credential_conflict", error_description: error.message });
+        return;
+      }
+      throw error;
+    }
     const client = findClient(tenant, token.request.clientId);
     if (!client) {
       res.status(400).json({ error: "invalid_request", error_description: "Passkey client is no longer available" });
@@ -466,6 +509,8 @@ export function registerOidcRoutes(app: Express, context: RouteContext): void {
       setSessionUser(req, res, config, tenant, user.user.sub, token.auth.originalLevel, context.sessionSecret, authTime);
     }
     const redirect = createCodeRedirectUrl(context.state, tenant.tenantId, client, token.request, user.user.sub, token.auth, authTime);
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Pragma", "no-cache");
     res.json({ redirect });
   });
 
@@ -481,7 +526,7 @@ export function registerOidcRoutes(app: Express, context: RouteContext): void {
     const username = readString(body.username)?.toLowerCase();
     const user = username ? resolveEffectiveUserByUsername(config, tenant, username) : undefined;
     const credentials = user ? context.passkeyStore.list(user.homeTenant.tenantId, user.user.sub) : [];
-    if (!(tenant.passkeysEnabled || tenant.passkeysMandatory) || !validation.ok || !user || credentials.length === 0) {
+    if (!tenant.secure || !(tenant.passkeysEnabled || tenant.passkeysMandatory) || !validation.ok || !user || credentials.length === 0) {
       res.status(400).json({ error: "invalid_request", error_description: "No passkey is available for this login" });
       return;
     }
@@ -489,19 +534,22 @@ export function registerOidcRoutes(app: Express, context: RouteContext): void {
     // Restrict the browser to credentials already registered for the resolved user.
     const webauthnChallenge = createPasskeyChallenge();
     const authenticationToken = createPasskeyLoginChallenge({
+      purpose: "passkey-auth",
       tenantId: tenant.tenantId,
       userSub: user.user.sub,
       request: validation.request,
       auth: authContext("passkey"),
       webauthnChallenge
     }, context.sessionSecret);
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Pragma", "no-cache");
     res.json({
       authenticationToken,
       publicKey: {
         challenge: webauthnChallenge,
         rpId: passkeyRpId(config),
         allowCredentials: credentials.map((record) => ({ type: "public-key", id: record.credentialId })),
-        userVerification: "preferred",
+        userVerification: "required",
         timeout: 60000
       }
     });
@@ -518,9 +566,9 @@ export function registerOidcRoutes(app: Express, context: RouteContext): void {
     const response = body.response && typeof body.response === "object" && !Array.isArray(body.response)
       ? body.response as Record<string, unknown>
       : {};
-    const token = verifyPasskeyChallenge(readString(body.authentication_token), tenant.tenantId, context.sessionSecret);
+    const token = verifyPasskeyChallenge(readString(body.authentication_token), tenant.tenantId, context.sessionSecret, "passkey-auth");
     const user = token ? resolveEffectiveUser(config, tenant, token.userSub) : undefined;
-    if (!(tenant.passkeysEnabled || tenant.passkeysMandatory) || !token?.webauthnChallenge || !user) {
+    if (!tenant.secure || !(tenant.passkeysEnabled || tenant.passkeysMandatory) || !token?.webauthnChallenge || !user) {
       res.status(400).json({ error: "invalid_request", error_description: "Passkey authentication token is invalid" });
       return;
     }
@@ -539,6 +587,10 @@ export function registerOidcRoutes(app: Express, context: RouteContext): void {
     });
     if (!ok) {
       res.status(401).json({ error: "invalid_passkey", error_description: "Passkey assertion is invalid" });
+      return;
+    }
+    if (!context.state.consumeWebauthnChallenge(token.webauthnChallenge, token.expiresAt)) {
+      res.status(400).json({ error: "invalid_request", error_description: "Passkey authentication challenge has already been used" });
       return;
     }
 
@@ -561,6 +613,8 @@ export function registerOidcRoutes(app: Express, context: RouteContext): void {
       authContext("passkey"),
       authTime
     );
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Pragma", "no-cache");
     res.json({ redirect });
   });
 
@@ -571,10 +625,11 @@ export function registerOidcRoutes(app: Express, context: RouteContext): void {
     const config = context.getConfig();
     const tenant = getTenantOr404(config, req, res);
     if (!tenant) return;
+    const body = readObjectBody(req);
     context.logger.verbose(config, "token request received", {
       tenantId: tenant.tenantId,
-      grantType: req.body.grant_type,
-      clientId: req.body.client_id
+      grantType: body.grant_type,
+      clientId: body.client_id
     });
 
     let clientAuthentication: ClientAuthenticationResult;
@@ -593,7 +648,7 @@ export function registerOidcRoutes(app: Express, context: RouteContext): void {
       context.logger.warn("token request rejected due to client authentication failure", {
         tenantId: tenant.tenantId,
         ...(clientAuthentication.clientId ? { clientId: clientAuthentication.clientId } : {}),
-        grantType: readString(req.body.grant_type),
+        grantType: readString(body.grant_type),
         clientAuthMethod: clientAuthentication.clientAuthMethod,
         clientSecretProvided: clientAuthentication.clientSecretProvided,
         reason: clientAuthentication.reason
@@ -603,7 +658,7 @@ export function registerOidcRoutes(app: Express, context: RouteContext): void {
     }
     const client = clientAuthentication.client;
 
-    const grantType = readString(req.body.grant_type);
+    const grantType = readString(body.grant_type);
     if (grantType === "authorization_code") {
       await handleAuthorizationCodeGrant({ ...context, config, tenant, client, req, res });
       return;
@@ -652,15 +707,17 @@ export function registerOidcRoutes(app: Express, context: RouteContext): void {
     }
 
     const { user } = subject;
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Pragma", "no-cache");
     res.json({
+      ...customClaims(user.claims),
       sub: user.sub,
       oid: user.sub,
       name: user.name,
       email: user.email,
       preferred_username: user.preferred_username,
       roles: user.roles,
-      tid: tenant.tenantId,
-      ...user.claims
+      tid: tenant.tenantId
     });
   });
 
@@ -675,6 +732,13 @@ export function registerOidcRoutes(app: Express, context: RouteContext): void {
     context.logger.info("mock session cleared", { tenantId: tenant.tenantId });
     const redirect = readString(req.query.post_logout_redirect_uri);
     if (redirect) {
+      if (!isAllowedPostLogoutRedirectUri(config, tenant, redirect)) {
+        res.status(400).json({
+          error: "invalid_request",
+          error_description: "post_logout_redirect_uri is not registered for this tenant"
+        });
+        return;
+      }
       res.redirect(redirect);
       return;
     }
@@ -774,6 +838,36 @@ function isAllowedAuthorizeRedirectUri(
 }
 
 /**
+ * Allows post-logout redirects only to same-origin relative paths, baseUrl origin, or a registered client redirect origin.
+ */
+function isAllowedPostLogoutRedirectUri(config: AppConfig, tenant: MockTenant, redirectUri: string): boolean {
+  if (/^\/(?![\/\\])/.test(redirectUri) && !/[\u0000-\u001f\\]/.test(redirectUri)) {
+    return true;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(redirectUri);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return false;
+  }
+  const allowedOrigins = new Set<string>([new URL(config.baseUrl).origin]);
+  for (const client of tenant.clients) {
+    if (!client.enabled) continue;
+    for (const uri of client.redirectUris) {
+      try {
+        allowedOrigins.add(new URL(uri).origin);
+      } catch {
+        // Ignore malformed redirect URIs
+      }
+    }
+  }
+  return allowedOrigins.has(parsed.origin);
+}
+
+/**
  * Validates an authorize request and normalizes it into internal state.
  */
 function validateAuthorizeRequest(
@@ -798,6 +892,27 @@ function validateAuthorizeRequest(
     };
   }
   | { ok: false; error: string; description?: string } {
+  const stringFields: Array<keyof AuthorizeQuery> = [
+    "client_id",
+    "redirect_uri",
+    "response_type",
+    "scope",
+    "state",
+    "nonce",
+    "prompt",
+    "device_id",
+    "acr_values",
+    "max_age",
+    "code_challenge",
+    "code_challenge_method"
+  ];
+  for (const field of stringFields) {
+    const value = query[field];
+    if (value !== undefined && typeof value !== "string") {
+      return { ok: false, error: "invalid_request", description: `${field} must be a single string value` };
+    }
+  }
+
   if (query.response_type !== "code") {
     return { ok: false, error: "unsupported_response_type", description: "Only response_type=code is supported" };
   }
@@ -951,7 +1066,7 @@ function satisfiesRequestedAcr(request: ValidatedAuthorizeRequest, auth: AuthCon
   if (request.acr !== MFA_ACR) {
     return true;
   }
-  return auth.level === "mfa" || auth.originalLevel === "mfa";
+  return satisfiesMfa(auth.level) || satisfiesMfa(auth.originalLevel);
 }
 
 /**
@@ -1000,7 +1115,7 @@ function createCodeRedirectUrl(
       state: request.state,
       nonce: request.nonce,
       deviceId: request.deviceId,
-      acr: request.acr,
+      acr: satisfiesRequestedAcr({ ...request, clientId: client.clientId }, auth) ? request.acr : undefined,
       codeChallenge: request.codeChallenge
     },
     userSub,
@@ -1042,7 +1157,9 @@ async function handleMfaLoginStep(args: {
   const body = args.req.body && typeof args.req.body === "object" ? args.req.body as Record<string, unknown> : {};
   const action = readString(body.mfa_action);
   const code = readString(body.mfa_code);
-  const mfaTenantId = args.user.homeTenant.tenantId;
+  const mfaTenantId = !args.tenant.secure && args.user.homeTenant.secure
+    ? args.tenant.tenantId
+    : args.user.homeTenant.tenantId;
   const mfaTenantIds = [...new Set([mfaTenantId, args.tenant.tenantId])];
   const user = args.user.user;
   const enrolled = args.mfaStore.isEnrolledForTenants(mfaTenantIds, user.sub);
@@ -1054,7 +1171,7 @@ async function handleMfaLoginStep(args: {
       return { complete: true, auth: args.challenge.auth };
     }
 
-    if (action === "setup") {
+    if (action === "setup" && !enrolled) {
       const secret = args.challenge.setupSecret ?? createTotpSecret();
       if (!code) {
         // First setup click shows the secret and asks for a code from the authenticator app.
@@ -1066,7 +1183,7 @@ async function handleMfaLoginStep(args: {
           setupSecret: secret
         }, args.sessionSecret);
         const otpauthUri = createTotpUri({
-          issuer: args.config.baseUrl.replace(/\/$/, ""),
+          issuer: totpIssuer(args.config),
           tenantId: mfaTenantId,
           accountName: user.preferred_username,
           secret
@@ -1093,7 +1210,7 @@ async function handleMfaLoginStep(args: {
           setupSecret: secret
         }, args.sessionSecret);
         const otpauthUri = createTotpUri({
-          issuer: args.config.baseUrl.replace(/\/$/, ""),
+          issuer: totpIssuer(args.config),
           tenantId: mfaTenantId,
           accountName: user.preferred_username,
           secret
@@ -1153,7 +1270,7 @@ async function handleMfaLoginStep(args: {
   if (args.tenant.twoFactorMandatory || mfaRequiredByRequest) {
     const secret = createTotpSecret();
     const otpauthUri = createTotpUri({
-      issuer: args.config.baseUrl.replace(/\/$/, ""),
+      issuer: totpIssuer(args.config),
       tenantId: mfaTenantId,
       accountName: user.preferred_username,
       secret
@@ -1266,12 +1383,13 @@ function authenticateMfaChallengeUser(
 /**
  * Signs the transient MFA state carried through login form posts.
  */
-function createMfaChallenge(challenge: Omit<MfaChallenge, "expiresAt">, sessionSecret: string): string {
+function createMfaChallenge(challenge: Omit<MfaChallenge, "purpose" | "expiresAt">, sessionSecret: string): string {
   const payload = Buffer.from(JSON.stringify({
     ...challenge,
+    purpose: "mfa",
     expiresAt: Date.now() + 5 * 60 * 1000
   }), "utf8").toString("base64url");
-  const signature = crypto.createHmac("sha256", sessionSecret).update(payload).digest("base64url");
+  const signature = crypto.createHmac("sha256", sessionSecret).update(`mfa\n${payload}`).digest("base64url");
   return `v1.${payload}.${signature}`;
 }
 
@@ -1282,12 +1400,12 @@ function verifyMfaChallenge(value: string | undefined, tenantId: string, session
   if (!value) {
     return undefined;
   }
-  const [version, payload, signature] = value.split(".");
-  if (version !== "v1" || !payload || !signature) {
+  const [version, payload, signature, extra] = value.split(".");
+  if (version !== "v1" || !payload || !signature || extra !== undefined) {
     return undefined;
   }
 
-  const expected = crypto.createHmac("sha256", sessionSecret).update(payload).digest("base64url");
+  const expected = crypto.createHmac("sha256", sessionSecret).update(`mfa\n${payload}`).digest("base64url");
   if (!constantTimeEqual(signature, expected)) {
     return undefined;
   }
@@ -1296,6 +1414,7 @@ function verifyMfaChallenge(value: string | undefined, tenantId: string, session
   try {
     const decoded = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as MfaChallenge;
     if (
+      decoded.purpose !== "mfa" ||
       decoded.tenantId !== tenantId ||
       typeof decoded.userSub !== "string" ||
       typeof decoded.expiresAt !== "number" ||
@@ -1315,36 +1434,42 @@ function verifyMfaChallenge(value: string | undefined, tenantId: string, session
  * Decides whether a logged-in user should be asked to enroll a passkey.
  */
 function shouldShowPasskeySetup(tenant: MockTenant, enrolled: boolean): boolean {
-  return (tenant.passkeysEnabled || tenant.passkeysMandatory) && !enrolled;
+  return tenant.secure && (tenant.passkeysEnabled || tenant.passkeysMandatory) && !enrolled;
 }
 
 /**
- * Signs transient passkey setup/authentication state.
+ * Signs transient passkey setup/authentication state with an explicit purpose.
  */
 function createPasskeyLoginChallenge(challenge: Omit<PasskeyChallenge, "expiresAt">, sessionSecret: string): string {
   const payload = Buffer.from(JSON.stringify({
     ...challenge,
     expiresAt: Date.now() + 5 * 60 * 1000
   }), "utf8").toString("base64url");
-  const signature = crypto.createHmac("sha256", sessionSecret).update(payload).digest("base64url");
+  const signature = crypto.createHmac("sha256", sessionSecret).update(`${challenge.purpose}\n${payload}`).digest("base64url");
   return `v1.${payload}.${signature}`;
 }
 
 /**
- * Verifies and decodes signed passkey setup/authentication state.
+ * Verifies and decodes signed passkey setup/authentication state for the expected purpose.
  */
-function verifyPasskeyChallenge(value: string | undefined, tenantId: string, sessionSecret: string): PasskeyChallenge | undefined {
+function verifyPasskeyChallenge(
+  value: string | undefined,
+  tenantId: string,
+  sessionSecret: string,
+  expectedPurpose: PasskeyChallengePurpose
+): PasskeyChallenge | undefined {
   if (!value) return undefined;
-  const [version, payload, signature] = value.split(".");
-  if (version !== "v1" || !payload || !signature) return undefined;
+  const [version, payload, signature, extra] = value.split(".");
+  if (version !== "v1" || !payload || !signature || extra !== undefined) return undefined;
 
-  const expected = crypto.createHmac("sha256", sessionSecret).update(payload).digest("base64url");
+  const expected = crypto.createHmac("sha256", sessionSecret).update(`${expectedPurpose}\n${payload}`).digest("base64url");
   if (!constantTimeEqual(signature, expected)) return undefined;
 
   // The payload may contain the WebAuthn challenge and original authorize request.
   try {
     const decoded = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as PasskeyChallenge;
     if (
+      decoded.purpose !== expectedPurpose ||
       decoded.tenantId !== tenantId ||
       typeof decoded.userSub !== "string" ||
       typeof decoded.expiresAt !== "number" ||
@@ -1359,6 +1484,13 @@ function verifyPasskeyChallenge(value: string | undefined, tenantId: string, ses
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Returns a colon-free TOTP issuer derived from baseUrl.
+ */
+function totpIssuer(config: AppConfig): string {
+  return new URL(config.baseUrl).hostname;
 }
 
 /**
@@ -1443,8 +1575,9 @@ async function handleAuthorizationCodeGrant(args: {
   req: Request;
   res: Response;
 }): Promise<void> {
-  const code = readString(args.req.body.code);
-  const redirectUri = readString(args.req.body.redirect_uri);
+  const body = readObjectBody(args.req);
+  const code = readString(body.code);
+  const redirectUri = readString(body.redirect_uri);
   if (!code || !redirectUri) {
     args.logger.warn("authorization code grant rejected because required fields are missing", {
       tenantId: args.tenant.tenantId,
@@ -1470,7 +1603,7 @@ async function handleAuthorizationCodeGrant(args: {
     return;
   }
 
-  const rawCodeVerifier = args.req.body.code_verifier;
+  const rawCodeVerifier = body.code_verifier;
   if (rawCodeVerifier !== undefined && typeof rawCodeVerifier !== "string") {
     sendTokenError(args.res, "invalid_request", "code_verifier must be a single string value");
     return;
@@ -1547,7 +1680,8 @@ async function handleRefreshTokenGrant(args: {
   req: Request;
   res: Response;
 }): Promise<void> {
-  const token = readString(args.req.body.refresh_token);
+  const body = readObjectBody(args.req);
+  const token = readString(body.refresh_token);
   if (!token) {
     args.logger.warn("refresh token grant rejected because refresh_token is missing", {
       tenantId: args.tenant.tenantId,
@@ -1680,6 +1814,8 @@ async function sendTokenSet(
     .replace(/\//g, "_")
     .replace(/=/g, "");
 
+  res.setHeader("Cache-Control", "no-store");
+  res.setHeader("Pragma", "no-cache");
   res.json({
     client_info: enc,
     token_type: "Bearer",
@@ -1703,9 +1839,10 @@ function authenticateClient(
   req: Request,
   rotationStore?: ClientSecretRotationStore
 ): ClientAuthenticationResult {
+  const body = readObjectBody(req);
   const basic = parseBasicAuth(req);
-  const clientId = basic?.clientId ?? readString(req.body.client_id);
-  const clientSecret = basic?.clientSecret ?? readString(req.body.client_secret);
+  const clientId = basic?.clientId ?? readString(body.client_id);
+  const clientSecret = basic?.clientSecret ?? readString(body.client_secret);
   const clientAuthMethod: ClientAuthenticationMethod = basic
     ? "client_secret_basic"
     : clientSecret !== undefined
@@ -1719,7 +1856,6 @@ function authenticateClient(
     clientSecretProvided,
     reason
   });
-
   if (!clientId) {
     return failure("missing_client_id");
   }
@@ -1767,10 +1903,14 @@ function parseBasicAuth(req: Request): { clientId: string; clientSecret: string 
   if (separator < 0) {
     return undefined;
   }
-  return {
-    clientId: decodeURIComponent(decoded.slice(0, separator)),
-    clientSecret: decodeURIComponent(decoded.slice(separator + 1))
-  };
+  try {
+    return {
+      clientId: decodeURIComponent(decoded.slice(0, separator)),
+      clientSecret: decodeURIComponent(decoded.slice(separator + 1))
+    };
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -1782,16 +1922,17 @@ function authenticateLogin(
   req: Request,
   passwordStore: PasswordStore
 ): { ok: true; user: ResolvedUser; auth: AuthContext } | { ok: false; description: string } {
+  const body = readObjectBody(req);
   if (!tenant.secure) {
     // Non-secure tenants intentionally trust the selected mock user.
-    const userSub = readString(req.body.user_sub);
+    const userSub = readString(body.user_sub);
     const user = userSub ? resolveEffectiveUser(config, tenant, userSub) : undefined;
     return user ? { ok: true, user, auth: authContext("mock") } : { ok: false, description: "Unknown user" };
   }
 
   // Secure tenants verify the password against the source tenant for shared users.
-  const username = readString(req.body.username)?.toLowerCase();
-  const password = readString(req.body.password);
+  const username = readString(body.username)?.toLowerCase();
+  const password = readString(body.password);
   if (!username || !password) {
     return { ok: false, description: "Email and password are required" };
   }

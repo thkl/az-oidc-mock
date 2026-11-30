@@ -13,6 +13,13 @@ export type PasskeyRecord = {
   lastUsedAt?: string;
 };
 
+export class PasskeyCredentialConflictError extends Error {
+  constructor(message = "Passkey credential is already registered to another user") {
+    super(message);
+    this.name = "PasskeyCredentialConflictError";
+  }
+}
+
 /**
  * Stores WebAuthn passkey credentials in memory or in passkeys.json.
  */
@@ -42,8 +49,17 @@ export class PasskeyStore {
    * Adds or replaces a stored passkey credential.
    */
   add(record: Omit<PasskeyRecord, "createdAt" | "lastUsedAt">): PasskeyRecord {
+    const existing = this.readRecords();
+    const conflict = existing.find(
+      (candidate) =>
+        candidate.credentialId === record.credentialId &&
+        (candidate.tenantId !== record.tenantId || candidate.userSub !== record.userSub)
+    );
+    if (conflict) {
+      throw new PasskeyCredentialConflictError();
+    }
     const saved: PasskeyRecord = { ...record, createdAt: new Date().toISOString() };
-    const records = this.readRecords().filter((candidate) => candidate.credentialId !== record.credentialId);
+    const records = existing.filter((candidate) => candidate.credentialId !== record.credentialId);
     records.push(saved);
     this.writeRecords(records);
     return saved;
@@ -105,12 +121,11 @@ export class PasskeyStore {
     }
     const resolved = path.resolve(this.storePath);
     ensurePrivateFilePermissions(resolved);
-    try {
-      const parsed = JSON.parse(fs.readFileSync(resolved, "utf8"));
-      return Array.isArray(parsed) ? parsed.filter(isPasskeyRecord) : [];
-    } catch {
-      return [];
+    const parsed = JSON.parse(fs.readFileSync(resolved, "utf8"));
+    if (!Array.isArray(parsed) || !parsed.every(isPasskeyRecord)) {
+      throw new Error(`Invalid passkey store format: ${resolved}`);
     }
+    return parsed;
   }
 
   /**
@@ -155,7 +170,12 @@ export function verifyPasskeyRegistration(input: {
   }
 
   // The attestation object contains authenticator data with credential ID and public key.
-  const attestation = decodeCbor(fromBase64Url(input.attestationObject)) as Map<unknown, unknown>;
+  let attestation: unknown;
+  try {
+    attestation = decodeCbor(fromBase64Url(input.attestationObject));
+  } catch {
+    return { ok: false, description: "Passkey registration response is invalid" };
+  }
   const authData = attestation instanceof Map ? attestation.get("authData") : undefined;
   if (!Buffer.isBuffer(authData)) {
     return { ok: false, description: "Passkey registration response is invalid" };
@@ -164,10 +184,17 @@ export function verifyPasskeyRegistration(input: {
     return { ok: false, description: "Passkey registration authenticator data is invalid" };
   }
 
-  // Store only the stable credential identifier and COSE public key.
+  // Store only the stable credential identifier and a verified, importable COSE public key.
   const credential = parseAttestedCredentialData(authData);
   if (!credential) {
     return { ok: false, description: "Passkey credential data is missing" };
+  }
+  try {
+    if (!cosePublicKeyToKeyObject(credential.publicKeyCose)) {
+      return { ok: false, description: "Passkey public key algorithm or format is unsupported" };
+    }
+  } catch {
+    return { ok: false, description: "Passkey public key is invalid" };
   }
 
   return {
@@ -197,7 +224,7 @@ function verifyPasskeyAssertion(input: {
   }
 
   const authData = fromBase64Url(input.authenticatorData);
-  if (!verifyRpIdHash(authData, input.rpId) || !hasUserPresent(authData)) {
+  if (!verifyRpIdHash(authData, input.rpId) || !hasUserPresent(authData) || !hasUserVerified(authData)) {
     return false;
   }
 
@@ -234,6 +261,13 @@ function verifyRpIdHash(authData: Buffer, rpId: string): boolean {
  */
 function hasUserPresent(authData: Buffer): boolean {
   return authData.length >= 37 && (authData[32] & 0x01) === 0x01;
+}
+
+/**
+ * Checks the user-verified flag in authenticator data (required for MFA-equivalent passkey login).
+ */
+function hasUserVerified(authData: Buffer): boolean {
+  return authData.length >= 37 && (authData[32] & 0x04) === 0x04;
 }
 
 /**
