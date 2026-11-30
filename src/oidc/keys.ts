@@ -1,8 +1,12 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { exportJWK, generateKeyPair, importJWK, type JWK } from "jose";
+import { exportJWK, exportPKCS8, generateKeyPair, importJWK, importPKCS8, type JWK } from "jose";
 import { ensurePrivateFilePermissions } from "../private-file.js";
+
+const DEFAULT_SIGNING_KEY_ID = "mock-key-1";
+
+export type SigningKeyWarning = (message: string, error: unknown) => void;
 
 export type SigningKeys = {
   kid: string;
@@ -13,32 +17,32 @@ export type SigningKeys = {
 /**
  * Loads or creates the RSA signing key pair and public JWKS document.
  */
-export async function createSigningKeys(keyPath?: string): Promise<SigningKeys> {
+export async function createSigningKeys(keyPath?: string, onWarning?: SigningKeyWarning): Promise<SigningKeys> {
   if (keyPath) {
-    return loadOrCreateSigningKeys(keyPath);
+    return loadOrCreateSigningKeys(keyPath, onWarning);
   }
 
   return generateSigningKeys();
 }
 
-async function loadOrCreateSigningKeys(keyPath: string): Promise<SigningKeys> {
+async function loadOrCreateSigningKeys(keyPath: string, onWarning?: SigningKeyWarning): Promise<SigningKeys> {
   const resolved = path.resolve(keyPath);
   try {
     return await readSigningKeys(resolved);
   } catch (error) {
-    if (!isMissingFile(error)) throw error;
+    if (!isMissingFile(error)) {
+      reportWarning(onWarning, "Persisted signing key is invalid; persistence is disabled and an ephemeral key will be used", error);
+      return generateSigningKeys();
+    }
   }
 
   const generated = await generateSigningKeys();
-  const privateJwk = await exportJWK(generated.privateKey);
-  privateJwk.kid = generated.kid;
-  privateJwk.use = "sig";
-  privateJwk.alg = "RS256";
-  fs.mkdirSync(path.dirname(resolved), { recursive: true });
   const temporaryPath = `${resolved}.${process.pid}.${crypto.randomBytes(8).toString("hex")}.tmp`;
 
   try {
-    fs.writeFileSync(temporaryPath, `${JSON.stringify(privateJwk)}\n`, {
+    const privateKeyPem = await exportPKCS8(generated.privateKey);
+    fs.mkdirSync(path.dirname(resolved), { recursive: true });
+    fs.writeFileSync(temporaryPath, privateKeyPem, {
       encoding: "utf8",
       flag: "wx",
       mode: 0o600
@@ -50,47 +54,72 @@ async function loadOrCreateSigningKeys(keyPath: string): Promise<SigningKeys> {
       return generated;
     } catch (error) {
       if (!isAlreadyExists(error)) throw error;
-      return readSigningKeys(resolved);
+      try {
+        return await readSigningKeys(resolved);
+      } catch (readError) {
+        reportWarning(onWarning, "Could not load the signing key created by another process; an ephemeral key will be used", readError);
+        return generated;
+      }
     }
+  } catch (error) {
+    reportWarning(onWarning, "Could not persist the signing key; persistence is disabled and an ephemeral key will be used", error);
+    return generated;
   } finally {
-    fs.rmSync(temporaryPath, { force: true });
+    try {
+      fs.rmSync(temporaryPath, { force: true });
+    } catch {
+      // Preserve startup if cleanup is blocked by a read-only or unavailable data directory.
+    }
   }
 }
 
 async function readSigningKeys(keyPath: string): Promise<SigningKeys> {
+  if (!fs.statSync(keyPath).isFile()) {
+    throw new Error(`Signing key path is not a regular file: ${keyPath}`);
+  }
   ensurePrivateFilePermissions(keyPath);
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(fs.readFileSync(keyPath, "utf8"));
-  } catch (error) {
-    throw new Error(`Signing key file is not valid JSON: ${keyPath}`, { cause: error });
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error(`Signing key file is invalid: ${keyPath}`);
+  const contents = fs.readFileSync(keyPath, "utf8").trim();
+  let privateKey: CryptoKey;
+  let kid = DEFAULT_SIGNING_KEY_ID;
+  let sourceJwk: JWK;
+
+  if (contents.startsWith("{")) {
+    // Continue accepting JWK files produced by earlier versions.
+    const parsed: unknown = JSON.parse(contents);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(`Signing key file is invalid: ${keyPath}`);
+    }
+    sourceJwk = parsed as JWK;
+    if (
+      sourceJwk.kty !== "RSA" ||
+      sourceJwk.alg !== "RS256" ||
+      typeof sourceJwk.kid !== "string" ||
+      sourceJwk.kid.length === 0 ||
+      !["n", "e", "d", "p", "q", "dp", "dq", "qi"].every((name) =>
+        typeof (sourceJwk as Record<string, unknown>)[name] === "string"
+      )
+    ) {
+      throw new Error(`Signing key file must contain a private RS256 RSA key or PKCS#8 PEM string: ${keyPath}`);
+    }
+    const imported = await importJWK(sourceJwk as JWK & { kty: "RSA" }, "RS256");
+    if (!(imported instanceof CryptoKey)) {
+      throw new Error(`Signing key file did not contain an asymmetric key: ${keyPath}`);
+    }
+    privateKey = imported;
+    kid = sourceJwk.kid;
+  } else {
+    privateKey = await importPKCS8(contents, "RS256", { extractable: true });
+    sourceJwk = await exportJWK(privateKey);
   }
 
-  const privateJwk = parsed as JWK;
-  if (
-    privateJwk.kty !== "RSA" ||
-    privateJwk.alg !== "RS256" ||
-    typeof privateJwk.kid !== "string" ||
-    privateJwk.kid.length === 0 ||
-    !["n", "e", "d", "p", "q", "dp", "dq", "qi"].every((name) =>
-      typeof (privateJwk as Record<string, unknown>)[name] === "string"
-    )
-  ) {
-    throw new Error(`Signing key file must contain a private RS256 RSA JWK: ${keyPath}`);
-  }
-
-  const privateKey = await importJWK(privateJwk as JWK & { kty: "RSA" }, "RS256");
-  if (!(privateKey instanceof CryptoKey)) {
-    throw new Error(`Signing key file did not contain an asymmetric key: ${keyPath}`);
-  }
+  sourceJwk.kid = kid;
+  sourceJwk.use = "sig";
+  sourceJwk.alg = "RS256";
 
   return {
-    kid: privateJwk.kid,
+    kid,
     privateKey,
-    jwks: { keys: [publicJwkFromPrivate(privateJwk)] }
+    jwks: { keys: [publicJwkFromPrivate(sourceJwk)] }
   };
 }
 
@@ -109,6 +138,14 @@ function isMissingFile(error: unknown): boolean {
   return isNodeError(error) && error.code === "ENOENT";
 }
 
+function reportWarning(onWarning: SigningKeyWarning | undefined, message: string, error: unknown): void {
+  if (onWarning) {
+    onWarning(message, error);
+    return;
+  }
+  process.stderr.write(`${message}: ${error instanceof Error ? error.message : String(error)}\n`);
+}
+
 function isAlreadyExists(error: unknown): boolean {
   return isNodeError(error) && error.code === "EEXIST";
 }
@@ -121,7 +158,7 @@ function isNodeError(error: unknown): error is NodeJS.ErrnoException {
  * Generates an ephemeral RSA signing key pair and its public JWKS document.
  */
 async function generateSigningKeys(): Promise<SigningKeys> {
-  const kid = "mock-key-1";
+  const kid = DEFAULT_SIGNING_KEY_ID;
   const { privateKey, publicKey } = await generateKeyPair("RS256", { extractable: true });
   const publicJwk = await exportJWK(publicKey);
   publicJwk.kid = kid;

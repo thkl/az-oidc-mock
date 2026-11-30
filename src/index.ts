@@ -54,8 +54,13 @@ const clientSecretRotationStore = new ClientSecretRotationStore(
   loadOrCreateClientSecretRotationKey(rotationStoreKeyPath, rotationStoreExists)
 );
 clientSecretRotationStore?.synchronizeConfig(config);
-const keys = await createSigningKeys(signingKeyPath);
 const logger = createLogger(config.logging);
+const keys = await createSigningKeys(signingKeyPath, (message, error) => {
+  logger.warn(message, {
+    signingKeyPath,
+    error: error instanceof Error ? error.message : String(error)
+  });
+});
 const state = new OidcState(refreshTokenStorePath);
 const passwordStore = new PasswordStore(passwdPath);
 const bootstrapSetupKey = isAdminSetupComplete(config, passwordStore)

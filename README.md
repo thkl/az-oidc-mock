@@ -86,7 +86,7 @@ Refresh tokens are persisted next to the active config file in `refresh-tokens.j
 
 Secure tenant passwords are read from a `passwd` file next to the active config file. If `CONFIG_PATH=/config/config.json`, the password file is `/config/passwd`.
 
-The RSA token-signing key is stored next to the config as `signing-key.json`, keeping the published JWKS stable across restarts. Persist this file with the rest of the config directory.
+The RSA token-signing key is stored next to the config in `signing-key.json` as a plain PKCS#8 PEM string, keeping the published JWKS stable across restarts. Older JWK JSON files are still accepted. If the key is invalid or cannot be persisted, the server logs a warning and starts with an ephemeral key; tokens then will not remain verifiable across restarts.
 
 The server applies owner-only (`0600`) permissions to the config, password, refresh-token, MFA, passkey, session-secret, signing-key, and client-secret rotation files. Existing files are tightened when loaded or read. Keep the containing directory writable for persisted updates and accessible only to the service account.
 
