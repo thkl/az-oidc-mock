@@ -8,6 +8,7 @@
     "dev": "tsx watch src/index.ts",
     "build": "tsc",
     "start": "node dist/index.js",
+    "backup": "node dist/backup.js",
     "test": "vitest run"
   },
   "keywords": [
@@ -20,6 +21,7 @@
   "license": "MIT",
   "packageManager": "pnpm@10.10.0",
   "dependencies": {
+    "age-encryption": "^0.3.1",
     "express": "5.2.1",
     "jose": "6.2.8",
     "qrcode": "^1.5.4",

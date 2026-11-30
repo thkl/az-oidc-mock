@@ -3,6 +3,7 @@ dist/
 config.json
 passwd
 session-secret
+signing-key.json
 refresh-tokens.json
 passkeys.json
 mfa.json

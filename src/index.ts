@@ -20,6 +20,7 @@ import {
 } from "./oidc/client-secret-rotation.js";
 
 const configPath = process.env.CONFIG_PATH ?? "config.json";
+const signingKeyPath = path.join(path.dirname(path.resolve(configPath)), "signing-key.json");
 const refreshTokenStorePath = path.join(path.dirname(path.resolve(configPath)), "refresh-tokens.json");
 const passwdPath = path.join(path.dirname(path.resolve(configPath)), "passwd");
 const passkeyStorePath = path.join(path.dirname(path.resolve(configPath)), "passkeys.json");
@@ -53,7 +54,7 @@ const clientSecretRotationStore = new ClientSecretRotationStore(
   loadOrCreateClientSecretRotationKey(rotationStoreKeyPath, rotationStoreExists)
 );
 clientSecretRotationStore?.synchronizeConfig(config);
-const keys = await createSigningKeys();
+const keys = await createSigningKeys(signingKeyPath);
 const logger = createLogger(config.logging);
 const state = new OidcState(refreshTokenStorePath);
 const passwordStore = new PasswordStore(passwdPath);
@@ -150,6 +151,7 @@ server.listen(port, () => {
     port,
     protocol: config.tls ? "https" : "http",
     tenantCount: config.tenants.length,
+    signingKeyPath,
     refreshTokenStorePath,
     passwdPath,
     passkeyStorePath,

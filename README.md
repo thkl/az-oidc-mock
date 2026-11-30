@@ -86,7 +86,38 @@ Refresh tokens are persisted next to the active config file in `refresh-tokens.j
 
 Secure tenant passwords are read from a `passwd` file next to the active config file. If `CONFIG_PATH=/config/config.json`, the password file is `/config/passwd`.
 
-The server applies owner-only (`0600`) permissions to the config, password, refresh-token, MFA, passkey, and session-secret files. Existing files are tightened when loaded or read. Keep the containing directory writable for persisted updates and accessible only to the service account.
+The RSA token-signing key is stored next to the config as `signing-key.json`, keeping the published JWKS stable across restarts. Persist this file with the rest of the config directory.
+
+The server applies owner-only (`0600`) permissions to the config, password, refresh-token, MFA, passkey, session-secret, signing-key, and client-secret rotation files. Existing files are tightened when loaded or read. Keep the containing directory writable for persisted updates and accessible only to the service account.
+
+## Backups
+
+Create an encrypted backup on demand with the `backup` command. Encryption uses the `age-encryption` Node package, so you do not need to install the age executable. The command also needs `tar`, which is available in the Docker image through Alpine's BusyBox.
+
+Give the command an age **recipient** (public key). It never needs the recovery identity/private key:
+
+```bash
+CONFIG_PATH=/config/config.json \
+OIDC_MOCK_BACKUP_AGE_RECIPIENT='age1...' \
+OIDC_MOCK_BACKUP_DIR=/backups \
+pnpm run backup
+```
+
+By default, backups are written to a `backups` directory beside the config file, and the newest 30 encrypted archives are kept. Set `OIDC_MOCK_BACKUP_RETENTION` to change that limit. The CLI also accepts `--recipient`, `--config`, `--output-dir`, and `--retention`; repeat `--recipient` to encrypt for more than one recovery key.
+
+The archive contains the config, persistent signing key, password hashes, session secret, refresh tokens, MFA and passkey enrollments, client-secret rotation state, and configured TLS certificate/key files. Optional state files are included when present. A manifest records the source paths and SHA-256 hashes. If the server uses `OIDC_MOCK_SESSION_SECRET`, run the backup command with the same variable so that secret is included. Keep the matching age private identity offline and store the encrypted archives somewhere separate from the app's data directory.
+
+Use the same command from the host's cron service for a scheduled backup. For example, after building the app and ensuring the cron account can read the config directory and write to the backup directory, add:
+
+```cron
+0 2 * * * cd /opt/az-oidc-mock && CONFIG_PATH=/var/lib/az-oidc-mock/config.json OIDC_MOCK_BACKUP_AGE_RECIPIENT='age1...' OIDC_MOCK_BACKUP_DIR=/var/backups/az-oidc-mock pnpm run backup >> /var/log/az-oidc-mock-backup.log 2>&1
+```
+
+For Docker, mount a writable host backup directory at `/backups` and schedule `docker exec` from the host. The container inherits its configured `CONFIG_PATH` and `OIDC_MOCK_SESSION_SECRET`:
+
+```cron
+0 2 * * * docker exec -e OIDC_MOCK_BACKUP_AGE_RECIPIENT='age1...' az-oidc-mock node /app/dist/backup.js --output-dir /backups >> /var/log/az-oidc-mock-backup.log 2>&1
+```
 
 Set `OIDC_MOCK_ADMIN_TOKEN` to enable internal password-management endpoints for containerized deployments where editing `passwd` directly is inconvenient.
 
