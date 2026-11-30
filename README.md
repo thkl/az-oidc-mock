@@ -94,6 +94,8 @@ The server applies owner-only (`0600`) permissions to the config, password, refr
 
 Create an encrypted backup on demand with the `backup` command. Encryption uses the `age-encryption` Node package, so you do not need to install the age executable. The command also needs `tar`, which is available in the Docker image through Alpine's BusyBox.
 
+The authenticated admin UI also has a **Download Backup** button. It creates the same encrypted archive in the configured backup directory and downloads it to the browser. Configure an age recipient with `OIDC_MOCK_BACKUP_AGE_RECIPIENT` or `OIDC_MOCK_BACKUP_AGE_RECIPIENT_FILE` before using the button.
+
 Give the command an age **recipient** (public key). It never needs the recovery identity/private key:
 
 ```bash

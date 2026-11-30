@@ -18,6 +18,7 @@ import {
 } from "../views/admin.js";
 import { readObjectBody, readString } from "./http.js";
 import type { RouteContext } from "./types.js";
+import { createConfiguredBackup } from "../backup.js";
 
 const ADMIN_TENANT_ID = "internal";
 const ADMIN_CLIENT_ID = "internal-admin";
@@ -281,6 +282,59 @@ export function registerAdminRoutes(app: Express, context: RouteContext): void {
       authStatus: createAuthStatus(context.getConfig(), context),
       user: { sub: auth.user.sub, name: auth.user.name, email: auth.user.email },
       csrfToken: createAdminCsrfToken(auth.user, context.sessionSecret)
+    });
+  });
+
+  /**
+   * Creates and downloads an encrypted backup from the authenticated admin UI.
+   */
+  app.post("/internal/admin/api/backup", async (req, res) => {
+    const auth = getAdminRequestUser(context.getConfig(), req, context.sessionSecret, context.passkeyStore);
+    if (!auth.ok) {
+      res.status(auth.status).json({ error: auth.error, error_description: auth.description });
+      return;
+    }
+    if (!verifyAdminCsrfToken(req, auth.user, context.sessionSecret)) {
+      res.status(403).json({ error: "csrf_failed", error_description: "Admin CSRF token is missing or invalid" });
+      return;
+    }
+    if (!context.configPath) {
+      res.status(503).json({ error: "backup_unavailable", error_description: "Config path is not available for backups" });
+      return;
+    }
+
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Pragma", "no-cache");
+    let backup;
+    try {
+      backup = await createConfiguredBackup(context.configPath);
+    } catch (error) {
+      context.logger.error("admin backup creation failed", {
+        adminUserSub: auth.user.sub,
+        error: error instanceof Error ? error.message : "unknown error"
+      });
+      res.status(503).json({
+        error: "backup_unavailable",
+        error_description: error instanceof Error ? error.message : "Unable to create an encrypted backup"
+      });
+      return;
+    }
+
+    context.logger.info("admin encrypted backup created", {
+      adminUserSub: auth.user.sub,
+      filename: backup.filename,
+      includedFileCount: backup.includedFiles.length
+    });
+    res.download(backup.path, backup.filename, (error) => {
+      if (!error) return;
+      context.logger.error("admin backup download failed", {
+        adminUserSub: auth.user.sub,
+        filename: backup.filename,
+        error: error.message
+      });
+      if (!res.headersSent) {
+        res.status(500).json({ error: "backup_download_failed", error_description: "The backup was created but could not be downloaded" });
+      }
     });
   });
 

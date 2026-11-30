@@ -31,10 +31,16 @@ type FileInput = {
   required?: boolean;
 };
 
+export type EncryptedBackup = {
+  path: string;
+  filename: string;
+  includedFiles: string[];
+};
+
 /**
  * Creates a compressed, age-encrypted backup of the app's persistent state.
  */
-async function createBackup(options: BackupOptions): Promise<string> {
+export async function createEncryptedBackup(options: BackupOptions): Promise<EncryptedBackup> {
   if (options.recipients.length === 0) {
     throw new Error("Set OIDC_MOCK_BACKUP_AGE_RECIPIENT, OIDC_MOCK_BACKUP_AGE_RECIPIENT_FILE, or pass --recipient with an age public recipient");
   }
@@ -92,13 +98,27 @@ async function createBackup(options: BackupOptions): Promise<string> {
     fs.renameSync(temporaryOutputPath, outputPath);
     pruneBackups(outputDir, retention);
 
-    process.stdout.write(`Encrypted backup written: ${outputPath}\n`);
-    process.stdout.write(`Included ${includedFiles.length} files: ${includedFiles.map((file) => file.archivePath).join(", ")}\n`);
-    return outputPath;
+    return {
+      path: outputPath,
+      filename: path.basename(outputPath),
+      includedFiles: includedFiles.map((file) => file.archivePath)
+    };
   } finally {
     fs.rmSync(temporaryRoot, { recursive: true, force: true });
     fs.rmSync(temporaryOutputPath, { force: true });
   }
+}
+
+/**
+ * Creates an encrypted backup using the recipient and retention settings from the process environment.
+ */
+export function createConfiguredBackup(configPath: string): Promise<EncryptedBackup> {
+  return createEncryptedBackup({
+    configPath,
+    outputDir: process.env.OIDC_MOCK_BACKUP_DIR,
+    recipients: recipientsFromEnvironment(),
+    retention: parseRetention(process.env.OIDC_MOCK_BACKUP_RETENTION ?? String(DEFAULT_RETENTION))
+  });
 }
 
 function buildFileInputs(configPath: string, configDir: string, rawConfig: Record<string, unknown>): FileInput[] {
@@ -390,7 +410,9 @@ async function main(): Promise<void> {
     printHelp();
     return;
   }
-  await createBackup(options);
+  const backup = await createEncryptedBackup(options);
+  process.stdout.write(`Encrypted backup written: ${backup.path}\n`);
+  process.stdout.write(`Included ${backup.includedFiles.length} files: ${backup.includedFiles.join(", ")}\n`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {

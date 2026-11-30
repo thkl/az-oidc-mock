@@ -369,6 +369,7 @@ export function renderAdminPage(user: MockUser): string {
     const state = {
       loading: true,
       saving: false,
+      backingUp: false,
       editable: { tenants: [] },
       selectedTenantId: '',
       selectedClientIndex: 0,
@@ -451,6 +452,7 @@ export function renderAdminPage(user: MockUser): string {
           <div class="actions">
             <button class="primary" type="button" data-action="save" \${state.saving || state.loading ? 'disabled' : ''}>Save</button>
             <button type="button" data-action="load" \${state.saving || state.loading ? 'disabled' : ''}>Reload</button>
+            <button type="button" data-action="backup" title="Download an encrypted backup of saved data" aria-busy="\${state.backingUp}" \${state.backingUp || state.loading ? 'disabled' : ''}>\${state.backingUp ? 'Creating backup…' : 'Download Backup'}</button>
             <button type="button" data-action="logout">Sign out</button>
           </div>
           \${state.status.message ? \`<div class="status \${escapeText(state.status.type)}" role="\${state.status.type === 'error' ? 'alert' : 'status'}">\${escapeText(state.status.message)}</div>\` : ''}
@@ -678,6 +680,7 @@ export function renderAdminPage(user: MockUser): string {
       if (action === 'logout') { location.assign('/internal/oauth2/v2.0/logout?post_logout_redirect_uri=' + encodeURIComponent('/internal/admin')); return; }
       if (action === 'load') return load();
       if (action === 'save') return save();
+      if (action === 'backup') return downloadBackup();
       if (action === 'select-tenant') return selectTenant(Number(event.currentTarget.dataset.index));
       if (action === 'add-tenant') return addTenant();
       if (action === 'duplicate-tenant') return duplicateTenant();
@@ -758,6 +761,32 @@ export function renderAdminPage(user: MockUser): string {
         state.status = { type: 'error', message: error.message };
       } finally {
         state.saving = false; render();
+      }
+    };
+    // Requests an encrypted backup with the authenticated admin session and downloads the archive.
+    const downloadBackup = async () => {
+      state.backingUp = true; state.status = { type: 'ok', message: 'Creating encrypted backup…' }; render();
+      try {
+        const response = await fetch('/internal/admin/api/backup', {
+          method: 'POST',
+          headers: { 'x-csrf-token': state.csrfToken }
+        });
+        if (!response.ok) {
+          const payload = await response.json().catch(() => ({}));
+          throw new Error(payload.error_description || 'Unable to create an encrypted backup');
+        }
+        const blob = await response.blob();
+        const disposition = response.headers.get('content-disposition') || '';
+        const filename = disposition.match(/filename="?([^";]+)"?/i)?.[1] || 'az-oidc-mock-backup.tar.gz.age';
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url; link.download = filename; document.body.append(link); link.click(); link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        state.status = { type: 'ok', message: 'Encrypted backup downloaded.' };
+      } catch (error) {
+        state.status = { type: 'error', message: error.message };
+      } finally {
+        state.backingUp = false; render();
       }
     };
     // Selects a tenant and resets child selections.
