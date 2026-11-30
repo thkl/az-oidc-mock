@@ -168,7 +168,8 @@ export function registerOidcRoutes(app: Express, context: RouteContext): void {
     }
     const prompts = parseScopes(readString(authorizeQuery.prompt));
     const promptNone = prompts.includes("none");
-    const promptLogin = prompts.includes("login");
+    const ignoreReauthenticationHints = validation.client.ignorePromptLoginAndMaxAgeZero;
+    const promptLogin = prompts.includes("login") && !ignoreReauthenticationHints;
     if (promptNone && promptLogin) {
       sendAuthorizeError(res, validation.request.redirectUri, validation.request.state, "invalid_request", "prompt=none cannot be combined with prompt=login");
       return;
@@ -178,7 +179,10 @@ export function registerOidcRoutes(app: Express, context: RouteContext): void {
     if (enableSessions === true && !promptLogin) {
       const storedSession = getSessionUser(req, config, tenant, context.sessionSecret, context.passkeyStore);
       // A session older than the requested max_age is ignored, so the user has to authenticate again.
-      const sessionUser = storedSession && satisfiesMaxAge(storedSession.authTime, validation.request.maxAge)
+      const requestedMaxAge = ignoreReauthenticationHints && validation.request.maxAge === 0
+        ? undefined
+        : validation.request.maxAge;
+      const sessionUser = storedSession && satisfiesMaxAge(storedSession.authTime, requestedMaxAge)
         ? storedSession
         : undefined;
       if (sessionUser) {

@@ -675,7 +675,8 @@ function addInternalAdmin(config: AppConfig, email: string): AppConfig {
       clientId: ADMIN_CLIENT_ID,
       redirectUris: [callbackUri],
       allowedScopes: ["openid", "profile", "email"],
-      enabled: true
+      enabled: true,
+      ignorePromptLoginAndMaxAgeZero: false
     };
     clients.push(adminClient);
   }

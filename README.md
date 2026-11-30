@@ -457,6 +457,8 @@ When `"enableSessions": true`, a successful login stores a tenant-scoped HTTP-on
 
 Use `sessionLifetimeSeconds` on the tenant to control how long the login-session cookie is valid. The default is `28800` seconds, which is 8 hours.
 
+Authorize requests with `prompt=login` or `max_age=0` normally require fresh authentication, even when a session cookie exists. To reuse the session for a specific client, set `ignorePromptLoginAndMaxAgeZero: true` on that client in the admin UI or config. This setting does not bypass positive `max_age` values or the tenant's MFA policy.
+
 ### Two-Factor Login
 
 Set `twoFactorEnabled` on a tenant to offer TOTP-based authenticator setup after the primary login. If the user has not enrolled yet, the login page lets them either set up 2FA or continue without it.

@@ -40,7 +40,8 @@ const clientSchema = z.object({
   rotationAllowedNames: z.array(rotationAllowedNameSchema).max(20).optional(),
   redirectUris: z.array(z.string().url()).min(1),
   allowedScopes: z.array(z.string()).default(["openid", "profile", "email"]),
-  enabled: z.boolean().default(true)
+  enabled: z.boolean().default(true),
+  ignorePromptLoginAndMaxAgeZero: z.boolean().default(false)
 }).superRefine((client, ctx) => {
   const names = new Set<string>();
   const values = new Set<string>();

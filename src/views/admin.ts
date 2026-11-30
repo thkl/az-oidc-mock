@@ -308,6 +308,7 @@ export function renderAdminPage(user: MockUser): string {
           client.rotationAllowedNames = client.rotationAllowedNames || [];
           client.rotationAllowedNamesText = client.rotationAllowedNames.join('\\n');
           client.clientSecretLifetimeDaysText = client.clientSecretLifetimeDays == null ? '' : String(client.clientSecretLifetimeDays);
+          client.ignorePromptLoginAndMaxAgeZero = Boolean(client.ignorePromptLoginAndMaxAgeZero);
           client.rotationSecretMetadata = client.rotationSecretMetadata || [];
         }
         for (const user of tenant.users) {
@@ -553,7 +554,8 @@ export function renderAdminPage(user: MockUser): string {
       <p class="meta">Optional, maximum 3650 days. New secrets start their lifetime when activated; existing secrets start when you first save this setting. Leave blank for no expiry.</p>
       <label>Rotation API Allowed Names <textarea data-field="client.rotationAllowedNamesText" spellcheck="false" placeholder="dev&#10;prod">\${escapeText(client.rotationAllowedNamesText || '')}</textarea></label>
       <p class="meta">One name per line. These names authorize the client to request rotation tokens. Leave empty to disable API rotation for this client.</p>
-      <div class="checks"><label class="check"><input data-field="client.enabled" type="checkbox" \${client.enabled ? 'checked' : ''}> Enabled</label></div>
+      <div class="checks"><label class="check"><input data-field="client.enabled" type="checkbox" \${client.enabled ? 'checked' : ''}> Enabled</label><label class="check"><input data-field="client.ignorePromptLoginAndMaxAgeZero" type="checkbox" \${client.ignorePromptLoginAndMaxAgeZero ? 'checked' : ''}> Ignore prompt=login and max_age=0</label></div>
+      <p class="meta">When enabled, this client can reuse an unexpired login session for these requests. Positive max_age values and MFA requirements still apply.</p>
       <label>Redirect URIs <textarea data-field="client.redirectUrisText" spellcheck="false">\${escapeText(client.redirectUrisText || '')}</textarea></label>
       <label>Allowed Scopes <textarea data-field="client.allowedScopesText" spellcheck="false">\${escapeText(client.allowedScopesText || '')}</textarea></label>
       <div class="actions"><button class="danger" type="button" data-action="remove-client">Delete Client</button></div>
@@ -653,6 +655,7 @@ export function renderAdminPage(user: MockUser): string {
       if (field === 'client.clientSecret') client.clientSecret = value;
       if (field === 'client.clientSecretLifetimeDaysText') client.clientSecretLifetimeDaysText = value;
       if (field === 'client.enabled') client.enabled = value;
+      if (field === 'client.ignorePromptLoginAndMaxAgeZero') client.ignorePromptLoginAndMaxAgeZero = value;
       if (field === 'client.redirectUrisText') client.redirectUrisText = value;
       if (field === 'client.allowedScopesText') client.allowedScopesText = value;
       if (field === 'client.rotationAllowedNamesText') client.rotationAllowedNamesText = value;
@@ -798,7 +801,7 @@ export function renderAdminPage(user: MockUser): string {
     const addTenant = () => {
       const suffix = Math.random().toString(36).slice(2, 6);
       const tenant = decorate({ tenants: [blankTenant()] }).tenants[0];
-      tenant.clients.push({ clientId: 'client-' + suffix, rotationAllowedNames: [], rotationAllowedNamesText: '', clientSecretLifetimeDaysText: '', rotationSecretMetadata: [], redirectUris: ['http://localhost:5173/auth/callback'], redirectUrisText: 'http://localhost:5173/auth/callback', allowedScopes: ['openid', 'profile', 'email'], allowedScopesText: 'openid profile email', enabled: true });
+      tenant.clients.push({ clientId: 'client-' + suffix, rotationAllowedNames: [], rotationAllowedNamesText: '', clientSecretLifetimeDaysText: '', rotationSecretMetadata: [], redirectUris: ['http://localhost:5173/auth/callback'], redirectUrisText: 'http://localhost:5173/auth/callback', allowedScopes: ['openid', 'profile', 'email'], allowedScopesText: 'openid profile email', enabled: true, ignorePromptLoginAndMaxAgeZero: false });
       tenant.users.push({ sub: 'user-' + suffix, name: 'New User', email: 'user-' + suffix + '@example.test', preferred_username: 'user-' + suffix + '@example.test', roles: [], rolesText: '', claims: {}, claimsText: '{}', newPassword: '' });
       state.editable.tenants.push(tenant);
       state.selectedTenantId = tenant.tenantId; render();
@@ -826,7 +829,7 @@ export function renderAdminPage(user: MockUser): string {
     // Adds a client to the selected tenant.
     const addClient = () => {
       const suffix = Math.random().toString(36).slice(2, 6);
-      selectedTenant().clients.push({ clientId: 'client-' + suffix, clientSecret: '', clientSecrets: [], rotationAllowedNames: [], rotationAllowedNamesText: '', clientSecretLifetimeDaysText: '', rotationSecretMetadata: [], redirectUris: ['http://localhost:5173/auth/callback'], redirectUrisText: 'http://localhost:5173/auth/callback', allowedScopes: ['openid', 'profile', 'email'], allowedScopesText: 'openid profile email', enabled: true });
+      selectedTenant().clients.push({ clientId: 'client-' + suffix, clientSecret: '', clientSecrets: [], rotationAllowedNames: [], rotationAllowedNamesText: '', clientSecretLifetimeDaysText: '', rotationSecretMetadata: [], redirectUris: ['http://localhost:5173/auth/callback'], redirectUrisText: 'http://localhost:5173/auth/callback', allowedScopes: ['openid', 'profile', 'email'], allowedScopesText: 'openid profile email', enabled: true, ignorePromptLoginAndMaxAgeZero: false });
       state.selectedClientIndex = selectedTenant().clients.length - 1; render();
     };
     // Opens the named-secret creation dialog for the selected client.
