@@ -36,7 +36,7 @@ type FileInput = {
  */
 async function createBackup(options: BackupOptions): Promise<string> {
   if (options.recipients.length === 0) {
-    throw new Error("Set OIDC_MOCK_BACKUP_AGE_RECIPIENT or pass --recipient with an age public recipient");
+    throw new Error("Set OIDC_MOCK_BACKUP_AGE_RECIPIENT, OIDC_MOCK_BACKUP_AGE_RECIPIENT_FILE, or pass --recipient with an age public recipient");
   }
 
   const configPath = path.resolve(options.configPath);
@@ -301,9 +301,7 @@ function parseOptions(argv: string[]): BackupOptions | "help" {
   let configPath = process.env.CONFIG_PATH ?? "config.json";
   let outputDir = process.env.OIDC_MOCK_BACKUP_DIR;
   let retention = parseRetention(process.env.OIDC_MOCK_BACKUP_RETENTION ?? String(DEFAULT_RETENTION));
-  const recipients = parseRecipients(
-    process.env.OIDC_MOCK_BACKUP_AGE_RECIPIENTS ?? process.env.OIDC_MOCK_BACKUP_AGE_RECIPIENT
-  );
+  const recipients: string[] = [];
   let recipientOptionSeen = false;
 
   for (let index = 0; index < argv.length; index += 1) {
@@ -326,11 +324,34 @@ function parseOptions(argv: string[]): BackupOptions | "help" {
     }
   }
 
-  return { configPath, outputDir, recipients, retention };
+  return {
+    configPath,
+    outputDir,
+    recipients: recipientOptionSeen ? recipients : recipientsFromEnvironment(),
+    retention
+  };
 }
 
 function parseRecipients(value: string | undefined): string[] {
   return value ? value.split(",").map((recipient) => recipient.trim()).filter(Boolean) : [];
+}
+
+function recipientsFromEnvironment(): string[] {
+  const filePath = process.env.OIDC_MOCK_BACKUP_AGE_RECIPIENT_FILE;
+  if (filePath !== undefined) {
+    let contents: string;
+    try {
+      contents = fs.readFileSync(filePath, "utf8").trim();
+    } catch (error) {
+      throw new Error(`Unable to read OIDC_MOCK_BACKUP_AGE_RECIPIENT_FILE (${filePath}): ${errorMessage(error)}`);
+    }
+    if (!contents) throw new Error(`OIDC_MOCK_BACKUP_AGE_RECIPIENT_FILE is empty: ${filePath}`);
+    return parseRecipients(contents);
+  }
+
+  return parseRecipients(
+    process.env.OIDC_MOCK_BACKUP_AGE_RECIPIENTS ?? process.env.OIDC_MOCK_BACKUP_AGE_RECIPIENT
+  );
 }
 
 function parseRetention(value: string): number {
@@ -355,7 +376,7 @@ function printHelp(): void {
   process.stdout.write(`  --output-dir <path>          Backup directory (default: config directory/backups)\n`);
   process.stdout.write(`  --retention <count>          Number of encrypted backups to keep (default: 30)\n`);
   process.stdout.write(`  --help                       Show this help\n\n`);
-  process.stdout.write(`Recipients can also be set with OIDC_MOCK_BACKUP_AGE_RECIPIENTS (comma-separated).\n`);
+  process.stdout.write(`Recipients can be set with OIDC_MOCK_BACKUP_AGE_RECIPIENTS (comma-separated) or read from OIDC_MOCK_BACKUP_AGE_RECIPIENT_FILE.\n`);
 }
 
 function errorMessage(error: unknown): string {

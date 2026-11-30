@@ -103,6 +103,8 @@ OIDC_MOCK_BACKUP_DIR=/backups \
 pnpm run backup
 ```
 
+For Docker secrets, set `OIDC_MOCK_BACKUP_AGE_RECIPIENT_FILE` to the mounted secret file path, for example `/run/secrets/backup-age-recipient`. When set, the file value takes precedence over the direct recipient environment variables. The file may end with a newline.
+
 By default, backups are written to a `backups` directory beside the config file, and the newest 30 encrypted archives are kept. Set `OIDC_MOCK_BACKUP_RETENTION` to change that limit. The CLI also accepts `--recipient`, `--config`, `--output-dir`, and `--retention`; repeat `--recipient` to encrypt for more than one recovery key.
 
 The archive contains the config, persistent signing key, password hashes, session secret, refresh tokens, MFA and passkey enrollments, client-secret rotation state, and configured TLS certificate/key files. Optional state files are included when present. A manifest records the source paths and SHA-256 hashes. If the server uses `OIDC_MOCK_SESSION_SECRET`, run the backup command with the same variable so that secret is included. Keep the matching age private identity offline and store the encrypted archives somewhere separate from the app's data directory.
@@ -113,10 +115,10 @@ Use the same command from the host's cron service for a scheduled backup. For ex
 0 2 * * * cd /opt/az-oidc-mock && CONFIG_PATH=/var/lib/az-oidc-mock/config.json OIDC_MOCK_BACKUP_AGE_RECIPIENT='age1...' OIDC_MOCK_BACKUP_DIR=/var/backups/az-oidc-mock pnpm run backup >> /var/log/az-oidc-mock-backup.log 2>&1
 ```
 
-For Docker, mount a writable host backup directory at `/backups` and schedule `docker exec` from the host. The container inherits its configured `CONFIG_PATH` and `OIDC_MOCK_SESSION_SECRET`:
+For Docker, mount a writable host backup directory at `/backups`, mount the secret at `/run/secrets/backup-age-recipient`, and schedule `docker exec` from the host. The command inherits its configured `CONFIG_PATH` and `OIDC_MOCK_SESSION_SECRET`:
 
 ```cron
-0 2 * * * docker exec -e OIDC_MOCK_BACKUP_AGE_RECIPIENT='age1...' az-oidc-mock node /app/dist/backup.js --output-dir /backups >> /var/log/az-oidc-mock-backup.log 2>&1
+0 2 * * * docker exec -e OIDC_MOCK_BACKUP_AGE_RECIPIENT_FILE=/run/secrets/backup-age-recipient az-oidc-mock node /app/dist/backup.js --output-dir /backups >> /var/log/az-oidc-mock-backup.log 2>&1
 ```
 
 Set `OIDC_MOCK_ADMIN_TOKEN` to enable internal password-management endpoints for containerized deployments where editing `passwd` directly is inconvenient.
