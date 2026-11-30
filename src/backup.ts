@@ -15,6 +15,7 @@ type BackupOptions = {
   configPath: string;
   outputDir?: string;
   recipients: string[];
+  passphrase?: string;
   retention: number;
 };
 
@@ -41,8 +42,14 @@ export type EncryptedBackup = {
  * Creates a compressed, age-encrypted backup of the app's persistent state.
  */
 export async function createEncryptedBackup(options: BackupOptions): Promise<EncryptedBackup> {
-  if (options.recipients.length === 0) {
-    throw new Error("Set OIDC_MOCK_BACKUP_AGE_RECIPIENT, OIDC_MOCK_BACKUP_AGE_RECIPIENT_FILE, or pass --recipient with an age public recipient");
+  if (options.recipients.length === 0 && options.passphrase === undefined) {
+    throw new Error("Configure an age recipient or OIDC_MOCK_BACKUP_PASSPHRASE_FILE for encrypted backups");
+  }
+  if (options.recipients.length > 0 && options.passphrase !== undefined) {
+    throw new Error("Configure either an age recipient or a backup passphrase, not both");
+  }
+  if (options.passphrase !== undefined && options.passphrase.length < 32) {
+    throw new Error("Backup passphrase must contain at least 32 characters; use a randomly generated value");
   }
 
   const configPath = path.resolve(options.configPath);
@@ -93,7 +100,7 @@ export async function createEncryptedBackup(options: BackupOptions): Promise<Enc
       mode: 0o600
     });
 
-    await encryptTarball(payloadDir, temporaryOutputPath, options.recipients);
+    await encryptTarball(payloadDir, temporaryOutputPath, options.recipients, options.passphrase);
     fs.chmodSync(temporaryOutputPath, 0o600);
     fs.renameSync(temporaryOutputPath, outputPath);
     pruneBackups(outputDir, retention);
@@ -117,6 +124,7 @@ export function createConfiguredBackup(configPath: string): Promise<EncryptedBac
     configPath,
     outputDir: process.env.OIDC_MOCK_BACKUP_DIR,
     recipients: recipientsFromEnvironment(),
+    passphrase: passphraseFromEnvironment(),
     retention: parseRetention(process.env.OIDC_MOCK_BACKUP_RETENTION ?? String(DEFAULT_RETENTION))
   });
 }
@@ -266,15 +274,25 @@ async function describeBackupFile(filePath: string, archivePath: string, sourceP
   };
 }
 
-async function encryptTarball(payloadDir: string, outputPath: string, recipients: string[]): Promise<void> {
+async function encryptTarball(
+  payloadDir: string,
+  outputPath: string,
+  recipients: string[],
+  passphrase?: string
+): Promise<void> {
+  const encrypter = new Encrypter();
+  if (passphrase !== undefined) {
+    encrypter.setPassphrase(passphrase);
+  } else {
+    for (const recipient of recipients) addAgeRecipient(encrypter, recipient);
+  }
+
   const tar = spawn("tar", ["-czf", "-", "-C", payloadDir, "."], {
     stdio: ["ignore", "pipe", "pipe"]
   });
   const tarResultPromise = observeProcess(tar, "tar");
 
   try {
-    const encrypter = new Encrypter();
-    for (const recipient of recipients) encrypter.addRecipient(recipient);
     if (!tar.stdout) throw new Error("tar did not provide an output stream");
     const encryptedStream = await encrypter.encrypt(Readable.toWeb(tar.stdout) as ReadableStream<Uint8Array>);
     await pipeline(
@@ -348,12 +366,13 @@ function parseOptions(argv: string[]): BackupOptions | "help" {
     configPath,
     outputDir,
     recipients: recipientOptionSeen ? recipients : recipientsFromEnvironment(),
+    passphrase: recipientOptionSeen ? undefined : passphraseFromEnvironment(),
     retention
   };
 }
 
 function parseRecipients(value: string | undefined): string[] {
-  return value ? value.split(",").map((recipient) => recipient.trim()).filter(Boolean) : [];
+  return value ? value.split(",").map((recipient) => unquote(recipient.trim())).filter(Boolean) : [];
 }
 
 function recipientsFromEnvironment(): string[] {
@@ -372,6 +391,47 @@ function recipientsFromEnvironment(): string[] {
   return parseRecipients(
     process.env.OIDC_MOCK_BACKUP_AGE_RECIPIENTS ?? process.env.OIDC_MOCK_BACKUP_AGE_RECIPIENT
   );
+}
+
+function passphraseFromEnvironment(): string | undefined {
+  const filePath = process.env.OIDC_MOCK_BACKUP_PASSPHRASE_FILE;
+  let passphrase: string | undefined;
+  if (filePath !== undefined) {
+    try {
+      passphrase = fs.readFileSync(filePath, "utf8").trim();
+    } catch (error) {
+      throw new Error(`Unable to read OIDC_MOCK_BACKUP_PASSPHRASE_FILE (${filePath}): ${errorMessage(error)}`);
+    }
+  } else if (process.env.OIDC_MOCK_BACKUP_PASSPHRASE !== undefined) {
+    passphrase = process.env.OIDC_MOCK_BACKUP_PASSPHRASE.trim();
+  }
+
+  if (passphrase === "") {
+    throw new Error("Configured backup passphrase is empty");
+  }
+  return passphrase;
+}
+
+function unquote(value: string): string {
+  if (value.length >= 2 && ((value[0] === '"' && value.at(-1) === '"') || (value[0] === "'" && value.at(-1) === "'"))) {
+    return value.slice(1, -1).trim();
+  }
+  return value;
+}
+
+function addAgeRecipient(encrypter: Encrypter, recipient: string): void {
+  const normalizedRecipient = unquote(recipient.trim());
+  if (normalizedRecipient.toUpperCase().startsWith("AGE-SECRET-KEY-")) {
+    throw new Error("OIDC_MOCK_BACKUP_AGE_RECIPIENT must be the public age recipient beginning with age1, not a private AGE-SECRET-KEY identity");
+  }
+  if (!normalizedRecipient.startsWith("age1")) {
+    throw new Error("Unsupported age recipient format; use a public age recipient beginning with age1, or set OIDC_MOCK_BACKUP_PASSPHRASE_FILE for a secret passphrase");
+  }
+  try {
+    encrypter.addRecipient(normalizedRecipient);
+  } catch (error) {
+    throw new Error(`Invalid public age recipient: ${errorMessage(error)}`, { cause: error });
+  }
 }
 
 function parseRetention(value: string): number {
@@ -397,6 +457,7 @@ function printHelp(): void {
   process.stdout.write(`  --retention <count>          Number of encrypted backups to keep (default: 30)\n`);
   process.stdout.write(`  --help                       Show this help\n\n`);
   process.stdout.write(`Recipients can be set with OIDC_MOCK_BACKUP_AGE_RECIPIENTS (comma-separated) or read from OIDC_MOCK_BACKUP_AGE_RECIPIENT_FILE.\n`);
+  process.stdout.write(`Passphrases can be set with OIDC_MOCK_BACKUP_PASSPHRASE or read from OIDC_MOCK_BACKUP_PASSPHRASE_FILE.\n`);
 }
 
 function errorMessage(error: unknown): string {
